@@ -146,3 +146,41 @@ async fn a_session_goes_from_launch_to_stream_to_stop() {
 	manager.stop_session().await.unwrap();
 	assert_eq!(phase(&manager).await, None);
 }
+
+/// The keys that the running streams use.
+async fn stream_keys(manager: &SessionManager) -> i64 {
+	let context = manager.get_session_context().await.unwrap().unwrap();
+	context.keys.clone_rx().unwrap().borrow().remote_input_key_id
+}
+
+#[tokio::test]
+async fn a_reconnecting_client_gets_its_keys_on_play() {
+	let (manager, _folder) = manager(launches_at_once);
+	launch_and_play(&manager, 1).await;
+
+	// Twice: a client can lose its connection again.
+	for id in [2, 3] {
+		manager.stage_resume_keys(keys(id)).await.unwrap();
+		announce(&manager, VideoFormat::H264).await.unwrap();
+		assert_eq!(stream_keys(&manager).await, id - 1);
+
+		manager.start_session().await.unwrap();
+		assert_eq!(stream_keys(&manager).await, id);
+	}
+
+	manager.stop_session().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_rejected_resume_leaves_the_running_client_alone() {
+	let (manager, _folder) = manager(launches_at_once);
+	launch_and_play(&manager, 1).await;
+
+	manager.stage_resume_keys(keys(2)).await.unwrap();
+	assert_eq!(announce(&manager, VideoFormat::Av1).await, Err(()));
+	assert_eq!(manager.start_session().await, Err(()));
+
+	assert_eq!(stream_keys(&manager).await, 1);
+	assert_eq!(phase(&manager).await, Some(SessionPhase::Active));
+	manager.stop_session().await.unwrap();
+}
