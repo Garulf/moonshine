@@ -74,6 +74,17 @@ impl Default for ControlStreamConfig {
 /// Pause after a network error, so that one that stays doesn't keep a CPU core busy.
 const NETWORK_ERROR_PAUSE: Duration = Duration::from_millis(100);
 
+/// Shortest time before a lost message is repeated, in milliseconds. ENet waits longer when the
+/// connection's round trips take longer. Its default of 5 seconds leaves a gamepad rumbling for as
+/// long when the message to stop is lost.
+const RESEND_TIMEOUT_MS: u32 = 150;
+
+/// Time without an answer after which ENet gives up on a client, in milliseconds (its default).
+const PEER_TIMEOUT_MS: u32 = 30_000;
+
+/// ENet's retry limit (its default).
+const PEER_TIMEOUT_LIMIT: u32 = 32;
+
 const ENCRYPTION_TAG_LENGTH: usize = 16;
 // Sequence number + tag + control message id.
 const MINIMUM_ENCRYPTED_LENGTH: usize = 4 + ENCRYPTION_TAG_LENGTH + 4;
@@ -595,6 +606,9 @@ async fn run_control_loop(
 		match serviced {
 			Ok(Some(Event::Connect { peer_id, .. })) => {
 				connected_peer = Some(peer_id);
+				if let Some(peer) = host.peer_mut(peer_id) {
+					peer.set_timeout(PEER_TIMEOUT_LIMIT, RESEND_TIMEOUT_MS, PEER_TIMEOUT_MS);
+				}
 			},
 			Ok(Some(Event::Disconnect { peer_id, .. })) => {
 				if connected_peer == Some(peer_id) {
@@ -925,6 +939,29 @@ mod tests {
 			.await;
 		let datagrams = datagrams.load(Ordering::Relaxed);
 		assert!(datagrams < 5, "{datagrams} datagrams for {COMMANDS} commands");
+	}
+
+	#[tokio::test]
+	async fn lost_feedback_is_repeated_soon() {
+		let stream = TestStream::start();
+		let lose_next = Arc::new(AtomicBool::new(false));
+		let address = relay(stream.address, {
+			let lose_next = lose_next.clone();
+			move |data| data.len() <= FEEDBACK_DATAGRAM || !lose_next.swap(false, Ordering::Relaxed)
+		})
+		.await;
+		let mut client = TestClient::connect(address).await;
+		stream.ping(&mut client).await;
+
+		lose_next.store(true, Ordering::Relaxed);
+		let sent = Instant::now();
+		stream.feedback.send(rumble(0));
+		client
+			.wait_for("the feedback", |event| matches!(event, Some(Event::Receive { .. })))
+			.await;
+		let took = sent.elapsed();
+		assert!(!lose_next.load(Ordering::Relaxed), "nothing was lost");
+		assert!(took < Duration::from_secs(5), "took {took:?}");
 	}
 
 	#[tokio::test]
