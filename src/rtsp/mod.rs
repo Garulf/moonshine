@@ -12,6 +12,7 @@ use tokio::net::TcpStream;
 mod announce;
 
 use crate::ShutdownReason;
+use crate::accept::accept_retrying;
 use crate::extensions::LaunchExtensions;
 use crate::gpu::GpuContext;
 use crate::network_link::NetworkLink;
@@ -138,10 +139,7 @@ impl RtspServer {
 							tracing::debug!("RTSP server listening on {}", socket_addr);
 
 							loop {
-								let (connection, address) = listener
-									.accept()
-									.await
-									.map_err(|e| tracing::error!("Failed to accept connection: {}", e))?;
+								let (connection, address) = accept_retrying("RTSP", || listener.accept()).await;
 								tracing::trace!("Accepted connection from {}", address);
 
 								tokio::spawn({

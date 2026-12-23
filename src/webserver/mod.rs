@@ -8,6 +8,7 @@ use std::{
 		Arc,
 		atomic::{AtomicBool, Ordering},
 	},
+	time::Duration,
 };
 
 use async_shutdown::ShutdownManager;
@@ -16,9 +17,10 @@ use hyper::{
 	Request, Response, StatusCode,
 	body::Bytes,
 	header::{self, HeaderValue},
+	server::conn::http1,
 	service::service_fn,
 };
-use hyper_util::rt::tokio::TokioIo;
+use hyper_util::rt::tokio::{TokioIo, TokioTimer};
 use image::ImageFormat;
 use image::imageops::FilterType;
 use network_interface::NetworkInterfaceConfig;
@@ -33,6 +35,7 @@ use crate::power::Power;
 use crate::session::stream::control::guests::GuestMedia;
 use crate::{
 	ShutdownReason,
+	accept::accept_retrying,
 	app_scanner::ApplicationManager,
 	clients::ClientManager,
 	session::{APP_LAUNCH_HTTP_TIMEOUT_SECS, SessionContext, SessionKeyData, SessionKeys, manager::SessionManager},
@@ -74,6 +77,9 @@ mod pairing;
 mod pake;
 mod routes;
 mod wake;
+
+/// How long a client may take to send a request's headers, or stay connected without a request.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Configuration for the embedded webserver.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -242,10 +248,7 @@ impl Webserver {
 
 							tracing::debug!("HTTP server listening for connections on {http_address}");
 							loop {
-								let (connection, address) = listener
-									.accept()
-									.await
-									.map_err(|e| tracing::error!("Failed to accept connection: {e}"))?;
+								let (connection, address) = accept_retrying("HTTP", || listener.accept()).await;
 								tracing::trace!("Accepted connection from {address}.");
 								let peer = PeerAddress(unmap_v4_mapped(address));
 
@@ -264,7 +267,7 @@ impl Webserver {
 									async move {
 										let _ = shutdown
 											.wrap_cancel(async move {
-												let _ = hyper::server::conn::http1::Builder::new()
+												let _ = http_connection(HEADER_READ_TIMEOUT)
 													.serve_connection(
 														io,
 														service_fn(|mut request: Request<hyper::body::Incoming>| {
@@ -330,10 +333,7 @@ impl Webserver {
 
 							tracing::debug!("HTTPS server listening for connections on {https_address}");
 							loop {
-								let (connection, address) = listener
-									.accept()
-									.await
-									.map_err(|e| tracing::error!("Failed to accept connection: {e}"))?;
+								let (connection, address) = accept_retrying("HTTPS", || listener.accept()).await;
 								tracing::trace!("Accepted TLS connection from {address}.");
 								let peer = PeerAddress(unmap_v4_mapped(address));
 								bandwidth_probe::limit_unsent(&connection);
@@ -354,7 +354,7 @@ impl Webserver {
 										};
 
 										let connection = match tokio::time::timeout(
-											std::time::Duration::from_secs(10),
+											Duration::from_secs(10),
 											acceptor.accept(connection),
 										)
 										.await
@@ -379,7 +379,7 @@ impl Webserver {
 
 										let _ = shutdown
 											.wrap_cancel(async move {
-												let _ = hyper::server::conn::http1::Builder::new()
+												let _ = http_connection(HEADER_READ_TIMEOUT)
 													// Little waits to be written, so the bandwidth probe's
 													// body ends soon after it stops.
 													.max_buf_size(bandwidth_probe::BUFFER_BYTES)
@@ -1544,6 +1544,20 @@ impl Webserver {
 	}
 }
 
+/// Settings for one HTTP connection, which is closed when the client sends no request in time.
+fn http_connection(header_read_timeout: Duration) -> http1::Builder {
+	let mut connection = http1::Builder::new();
+	connection
+		.timer(TokioTimer::new())
+		.header_read_timeout(header_read_timeout);
+	connection
+}
+
+/// Bind a TCP listener for the webserver. When the address is IPv6 we disable
+/// `IPV6_V6ONLY` so the single socket also accepts IPv4-mapped connections. This
+/// lets clients reach us over whichever family mDNS advertised (avahi publishes
+/// both an A and AAAA record), avoiding the "online/offline" flip-flop that
+/// happens when one family has no listener.
 fn bind_listener(address: SocketAddr) -> std::io::Result<TcpListener> {
 	let socket = Socket::new(Domain::for_address(address), Type::STREAM, Some(Protocol::TCP))?;
 	if address.is_ipv6() {
@@ -1897,4 +1911,22 @@ fn escape_xml(input: impl AsRef<str>) -> String {
 		.replace(">", "&gt;")
 		.replace("\"", "&quot;")
 		.replace("'", "&apos;")
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[tokio::test]
+	async fn a_client_that_sends_no_request_is_disconnected() {
+		let (_client, server) = tokio::io::duplex(64);
+		let connection = http_connection(Duration::from_millis(50)).serve_connection(
+			TokioIo::new(server),
+			service_fn(|_| async { Ok::<_, Infallible>(Response::new(Full::new(Bytes::new()))) }),
+		);
+
+		let closed = tokio::time::timeout(Duration::from_secs(5), connection).await;
+
+		assert!(closed.is_ok(), "the connection is still open");
+	}
 }
