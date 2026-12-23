@@ -2,6 +2,7 @@
 #![allow(clippy::result_unit_err)]
 
 pub mod app_scanner;
+pub(crate) mod atomic_file;
 pub mod clients;
 pub mod config;
 pub(crate) mod crypto;

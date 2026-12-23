@@ -28,6 +28,7 @@ use toml_edit::{ArrayOfTables, DocumentMut, Item, Table};
 
 use crate::ShutdownReason;
 use crate::app_scanner::{ApplicationManager, ApplicationScannerConfig};
+use crate::atomic_file::write_atomically;
 use crate::clients::ClientManager;
 use crate::config::Config;
 use crate::gpu::GpuContext;
@@ -1107,15 +1108,6 @@ impl UiBackend {
 
 fn default_device_name(fingerprint: &str) -> String {
 	format!("Device {}", fingerprint.get(..4).unwrap_or(fingerprint).to_uppercase())
-}
-
-fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
-	let temporary = path.with_extension("toml.tmp");
-	std::fs::write(&temporary, text)?;
-	if let Ok(metadata) = std::fs::metadata(path) {
-		let _ = std::fs::set_permissions(&temporary, metadata.permissions());
-	}
-	std::fs::rename(&temporary, path)
 }
 
 fn path_exists(path: &str) -> bool {
