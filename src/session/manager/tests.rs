@@ -290,3 +290,85 @@ async fn the_streams_have_the_size_of_the_compositor() {
 	drop(guard);
 	manager.stop_session().await.unwrap();
 }
+
+/// An application that keeps running until the test lets it exit.
+struct SlowToExit(std::sync::mpsc::Receiver<()>);
+
+impl Drop for SlowToExit {
+	fn drop(&mut self) {
+		let _ = self.0.recv_timeout(Duration::from_secs(10));
+	}
+}
+
+/// A manager whose first application exits when the test drops the sender.
+fn manager_of_slow_application() -> (SessionManager, TempDir, std::sync::mpsc::Sender<()>) {
+	let (exit, exits) = std::sync::mpsc::channel();
+	let first = std::sync::Mutex::new(Some(SlowToExit(exits)));
+	let (manager, folder) = manager(move |session| {
+		let application = Application::for_tests(first.lock().unwrap().take());
+		Box::pin(std::future::ready(Ok(session.launch_for_tests(application))))
+	});
+	(manager, folder, exit)
+}
+
+/// Fail instead of waiting for an application that the test holds.
+async fn at_once<T>(future: impl Future<Output = T>) -> T {
+	tokio::time::timeout(Duration::from_secs(2), future)
+		.await
+		.expect("this should not wait for the application")
+}
+
+fn spawn_stop(manager: &SessionManager) -> tokio::task::JoinHandle<Result<(), ()>> {
+	let manager = manager.clone();
+	tokio::spawn(async move { manager.stop_session().await })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_manager_answers_while_an_application_stops() {
+	let (manager, _folder, exit) = manager_of_slow_application();
+	launch_and_play(&manager, 1).await;
+
+	let stop = spawn_stop(&manager);
+	at_once(wait_until_stopped(&manager)).await;
+	assert!(!stop.is_finished());
+
+	drop(exit);
+	stop.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_next_game_waits_for_the_last_one_to_stop() {
+	let (manager, _folder, exit) = manager_of_slow_application();
+	launch(&manager, 1).await;
+	let stop = spawn_stop(&manager);
+	at_once(wait_until_stopped(&manager)).await;
+
+	let next = tokio::spawn({
+		let manager = manager.clone();
+		async move { launch(&manager, 2).await }
+	});
+	tokio::time::sleep(SOON).await;
+	assert_eq!(phase(&manager).await, None);
+	assert!(!next.is_finished());
+
+	drop(exit);
+	stop.await.unwrap().unwrap();
+	next.await.unwrap();
+	assert_eq!(phase(&manager).await, Some(SessionPhase::Launched));
+	manager.stop_session().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_gives_up_on_a_stop_does_not_undo_it() {
+	let (manager, _folder, exit) = manager_of_slow_application();
+	launch_and_play(&manager, 1).await;
+	let stop = spawn_stop(&manager);
+	at_once(wait_until_stopped(&manager)).await;
+
+	stop.abort();
+	drop(exit);
+
+	// Waits for the streams of the first session too.
+	launch(&manager, 2).await;
+	manager.stop_session().await.unwrap();
+}

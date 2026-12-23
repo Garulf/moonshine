@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use async_shutdown::ShutdownManager;
-use tokio::sync::{Mutex, broadcast, watch};
+use tokio::sync::{Mutex, MutexGuard, Notify, broadcast, watch};
 use tokio::time::Instant;
 
 use crate::ShutdownReason;
@@ -91,6 +91,8 @@ pub enum SessionShutdownReason {
 	UserStopped,
 	/// The application runs, but no client started the streams in time.
 	NoClient,
+	/// The application or the streams failed to start.
+	StartFailed,
 	/// The launched application exited.
 	ApplicationStopped,
 	/// Video packet handler stopped unexpectedly.
@@ -109,6 +111,27 @@ pub enum SessionShutdownReason {
 	InputHandlerStopped,
 	/// Compositor stopped unexpectedly.
 	CompositorStopped,
+}
+
+/// The manager's side of the task that stops a session (see [`supervise_session`]).
+struct Supervisor {
+	/// Asks the task to stop the session.
+	stop_requested: Arc<Notify>,
+
+	/// Closes when the session has stopped completely.
+	stopped: watch::Receiver<()>,
+}
+
+impl Supervisor {
+	fn has_stopped(&self) -> bool {
+		self.stopped.has_changed().is_err()
+	}
+
+	/// Wait until the session has stopped completely.
+	fn wait_stopped(&self) -> impl Future<Output = ()> + use<> {
+		let mut stopped = self.stopped.clone();
+		async move { while stopped.changed().await.is_ok() {} }
+	}
 }
 
 struct SessionManagerInner {
@@ -162,8 +185,8 @@ struct SessionManagerInner {
 	/// Broadcast sender for per-frame encoding statistics.
 	stats_tx: StatsSender,
 
-	/// Watchdog task for monitoring unexpected session shutdowns.
-	stop_watcher: Option<tokio::task::JoinHandle<()>>,
+	/// Stops the current session, or still stops the last one: that can take seconds.
+	supervisor: Option<Supervisor>,
 
 	/// When the session stops unless a client has started its streams by then. Only a launched
 	/// session has one: the control stream watches over an active session.
@@ -196,11 +219,10 @@ struct SessionManagerInner {
 }
 
 impl SessionManagerInner {
-	fn reset_session(&mut self) {
-		if let Some(handle) = self.stop_watcher.take() {
-			handle.abort();
-		}
-		self.session = None;
+	/// Forget the session. Drop what this returns without the manager's lock: that stops the
+	/// application, which can take seconds.
+	#[must_use]
+	fn take_session(&mut self) -> Option<SessionState> {
 		self.play_deadline.send_replace(None);
 		self.keys_tx = None;
 		self.video_stream_context = None;
@@ -209,7 +231,7 @@ impl SessionManagerInner {
 		self.audio_start = None;
 		self.session_client = None;
 		self.session_started = None;
-		self.stop = ShutdownManager::new();
+		self.session.take()
 	}
 
 	/// Give a client the stream timeout, from now, to start the streams.
@@ -221,9 +243,6 @@ impl SessionManagerInner {
 
 impl Drop for SessionManagerInner {
 	fn drop(&mut self) {
-		if let Some(handle) = self.stop_watcher.take() {
-			handle.abort();
-		}
 		if self.session.is_some() {
 			tracing::debug!("Stopping active session before shutdown.");
 			let _ = self.stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown);
@@ -286,7 +305,7 @@ impl SessionManager {
 			video_stream_context: None,
 			audio_stream_context: None,
 			stats_tx: StatsSender::new(256),
-			stop_watcher: None,
+			supervisor: None,
 			play_deadline: watch::Sender::new(None),
 			video_start: None,
 			audio_start: None,
@@ -430,11 +449,27 @@ impl SessionManager {
 		Ok(guard.session.as_ref().map(|s| s.context().clone()))
 	}
 
-	/// Initialize a new session with the provided context.
+	/// Lock the manager for a new session, once the last one has stopped completely.
+	async fn lock_when_stopped(&self) -> MutexGuard<'_, SessionManagerInner> {
+		loop {
+			let guard = self.inner.lock().await;
+			let stopping = guard.supervisor.as_ref().filter(|supervisor| !supervisor.has_stopped());
+			match stopping {
+				Some(supervisor) if guard.keys_tx.is_none() => {
+					let stopped = supervisor.wait_stopped();
+					drop(guard);
+					stopped.await;
+				},
+				_ => return guard,
+			}
+		}
+	}
+
+	/// Initialize a new session with the provided context. Waits while the last one still stops.
 	///
 	/// The session is not launched until `launch_session` is called.
 	pub async fn initialize_session(&self, mut context: SessionContext) -> Result<(), ()> {
-		let mut guard = self.inner.lock().await;
+		let mut guard = self.lock_when_stopped().await;
 
 		if guard.session.is_some() || guard.keys_tx.is_some() {
 			tracing::warn!("Session already initialized, rejecting InitializeSession command.");
@@ -459,7 +494,7 @@ impl SessionManager {
 		let audio_config = guard.audio_config.clone();
 		let control_config = guard.control_config.clone();
 		let address = guard.address.clone();
-		let stop = guard.stop.clone();
+		let stop = ShutdownManager::new();
 		let stats_tx = guard.stats_tx.clone();
 		let sandbox = guard.sandbox.clone();
 		let session = InitializedSession::new(
@@ -471,15 +506,16 @@ impl SessionManager {
 			context,
 			session_name,
 			gpu,
-			stop,
+			stop.clone(),
 			stats_tx,
 			sandbox,
 		)
 		.await?;
+		guard.stop = stop;
 		guard.session = Some(SessionState::Initialized(session));
 		guard.session_started = Some(SystemTime::now());
 
-		spawn_session_watchdog(&self.inner, &mut guard);
+		spawn_session_supervisor(&self.inner, &mut guard);
 		tracing::info!("Session initialized successfully, waiting to be launched.");
 
 		// Set the keys sender here so that it is not set if session initialization failed.
@@ -489,10 +525,10 @@ impl SessionManager {
 
 	/// Launch the session by starting the compositor and application, but don't start streams until RTSP ANNOUNCE is received.
 	pub async fn launch_session(&self) -> Result<(), ()> {
-		let launch = {
+		let (launch, stop) = {
 			let mut guard = self.inner.lock().await;
 			match guard.session.take() {
-				Some(SessionState::Initialized(session)) => (guard.launch)(session),
+				Some(SessionState::Initialized(session)) => ((guard.launch)(session), guard.stop.clone()),
 				Some(SessionState::Launched(launched)) => {
 					guard.session = Some(SessionState::Launched(launched));
 					tracing::warn!("LaunchSession rejected: session already launched");
@@ -511,17 +547,19 @@ impl SessionManager {
 		};
 
 		tracing::info!("Launching session (starting compositor and app).");
-		match launch.await {
-			Ok(launched) => {
-				let mut guard = self.inner.lock().await;
+		let launched = launch.await;
+		let mut guard = self.inner.lock().await;
+		match launched {
+			Ok(launched) if !stop.is_shutdown_triggered() => {
 				guard.session = Some(SessionState::Launched(launched));
 				guard.wait_for_play();
 				tracing::info!("Session launched successfully, waiting for RTSP ANNOUNCE.");
 				Ok(())
 			},
-			Err(()) => {
-				let mut guard = self.inner.lock().await;
-				guard.reset_session();
+			launched => {
+				drop(guard);
+				drop_in_background(launched).await;
+				let _ = stop.trigger_shutdown(SessionShutdownReason::StartFailed);
 				tracing::warn!("Failed to launch session, waiting for new session.");
 				Err(())
 			},
@@ -609,35 +647,25 @@ impl SessionManager {
 				Ok(())
 			},
 			Err(()) => {
-				guard.reset_session();
 				tracing::error!("Failed to start session streams.");
+				let _ = guard.stop.trigger_shutdown(SessionShutdownReason::StartFailed);
 				Err(())
 			},
 		}
 	}
 
-	/// Stop the session and return to Uninitialized state.
+	/// Stop the session, and wait until it has stopped completely.
 	pub async fn stop_session(&self) -> Result<(), ()> {
-		let (stop, shutdown) = {
-			let mut guard = self.inner.lock().await;
-			match guard.session {
-				Some(_) => {},
-				None => return Ok(()),
-			}
-			let stop = guard.stop.clone();
-			let shutdown = guard.shutdown.clone();
-
-			// Drop session first, which drops the Application.
-			guard.reset_session();
-			(stop, shutdown)
+		let (stop, stopped) = {
+			let guard = self.inner.lock().await;
+			let Some(supervisor) = guard.supervisor.as_ref().filter(|supervisor| !supervisor.has_stopped()) else {
+				return Ok(());
+			};
+			supervisor.stop_requested.notify_one();
+			(guard.stop.clone(), supervisor.wait_stopped())
 		};
-
-		// Then trigger shutdown of the compositor & streams.
-		let _ = stop.trigger_shutdown(SessionShutdownReason::UserStopped);
-
-		wait_for_session_shutdown(&stop, &shutdown, SESSION_SHUTDOWN_TIMEOUT_SECS).await?;
-		tracing::info!("Session stopped by user, waiting for new session.");
-		Ok(())
+		stopped.await;
+		if stop.is_shutdown_completed() { Ok(()) } else { Err(()) }
 	}
 
 	/// Stream to a browser: start a new session, or attach again to the session of a browser that
@@ -790,64 +818,91 @@ impl SessionManager {
 	}
 }
 
-/// Spawn a watchdog task to monitor the session for unexpected shutdowns.
-fn spawn_session_watchdog(inner: &Arc<Mutex<SessionManagerInner>>, guard: &mut SessionManagerInner) {
-	if guard.stop_watcher.is_some() {
-		tracing::error!("Session watchdog already running, not spawning another.");
-		return;
-	}
-
-	let inner = inner.clone();
-	let stop = guard.stop.clone();
-	let shutdown = guard.shutdown.clone();
+/// Spawn the task that stops the session, whatever the reason.
+fn spawn_session_supervisor(inner: &Arc<Mutex<SessionManagerInner>>, guard: &mut SessionManagerInner) {
+	let stop_requested = Arc::new(Notify::new());
+	let (stopped_tx, stopped) = watch::channel(());
+	let supervise = supervise_session(
+		inner.clone(),
+		guard.stop.clone(),
+		guard.shutdown.clone(),
+		stop_requested.clone(),
+		guard.play_deadline.subscribe(),
+	);
 	// Hold the application's shutdown open until the session has fully stopped:
 	// the process exits once it completes, and exiting while the session's
 	// threads are still tearing down (the encoder's Vulkan device, the
 	// compositor's GL renderer) crashes in NVIDIA's exit handlers.
-	let delay = shutdown
+	let delay = guard
+		.shutdown
 		.delay_shutdown_token()
 		.inspect_err(|e| tracing::warn!("Failed to delay shutdown for the session: {e:?}"))
 		.ok();
-	let play_deadline = guard.play_deadline.subscribe();
-	let handle = tokio::spawn(async move {
-		tokio::select! {
-			reason = stop.wait_shutdown_triggered() => {
-				if reason == SessionShutdownReason::UserStopped {
-					tracing::info!("Session shutdown requested by user.");
-				} else {
-					tracing::warn!("Session stopped unexpectedly (reason: {reason:?}), waiting for new session.");
-				}
-			},
-			_ = shutdown.wait_shutdown_triggered() => {
-				tracing::debug!("Global shutdown triggered, stopping active session.");
-				let _ = stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown);
-			},
-			() = stop_without_client(&inner, &stop, play_deadline) => {
-				tracing::warn!("No client started the streams in time, stopping the session.");
-			},
-		}
-
-		// First drop the session so that the application exits as soon as possible.
-		// `reset_session` aborts the watchdog's handle, and this task is the
-		// watchdog: detach the handle first, or the abort would cancel the wait
-		// below.
-		{
-			let mut guard = inner.lock().await;
-			drop(guard.stop_watcher.take());
-			guard.reset_session();
-		}
-
-		// Then wait for the session to shut down.
-		let timeout = std::time::Duration::from_secs(SESSION_SHUTDOWN_TIMEOUT_SECS);
-		if tokio::time::timeout(timeout, stop.wait_shutdown_complete())
-			.await
-			.is_err()
-		{
-			tracing::error!("Session shutdown timed out after {SESSION_SHUTDOWN_TIMEOUT_SECS}s.");
-		}
+	tokio::spawn(async move {
+		supervise.await;
+		drop(stopped_tx);
 		drop(delay);
 	});
-	guard.stop_watcher = Some(handle);
+	guard.supervisor = Some(Supervisor {
+		stop_requested,
+		stopped,
+	});
+}
+
+/// Wait until the session has to stop, then stop it. The manager's lock is free while it stops.
+async fn supervise_session(
+	inner: Arc<Mutex<SessionManagerInner>>,
+	stop: ShutdownManager<SessionShutdownReason>,
+	shutdown: ShutdownManager<ShutdownReason>,
+	stop_requested: Arc<Notify>,
+	play_deadline: watch::Receiver<Option<Instant>>,
+) {
+	let mut requested = false;
+	tokio::select! {
+		reason = stop.wait_shutdown_triggered() => {
+			tracing::warn!("Session stopped unexpectedly (reason: {reason:?}), waiting for new session.");
+		},
+		() = stop_requested.notified() => {
+			tracing::info!("Session shutdown requested by user.");
+			requested = true;
+		},
+		_ = shutdown.wait_shutdown_triggered() => {
+			tracing::debug!("Global shutdown triggered, stopping active session.");
+			let _ = stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown);
+		},
+		() = stop_without_client(&inner, &stop, play_deadline) => {
+			tracing::warn!("No client started the streams in time, stopping the session.");
+		},
+	}
+
+	// First drop the session, so that the application exits as soon as possible: when the user
+	// stops the session, before the compositor and the streams do.
+	let session = inner.lock().await.take_session();
+	drop_in_background(session).await;
+	if requested {
+		let _ = stop.trigger_shutdown(SessionShutdownReason::UserStopped);
+	}
+
+	let timeout = Duration::from_secs(SESSION_SHUTDOWN_TIMEOUT_SECS);
+	if tokio::time::timeout(timeout, stop.wait_shutdown_complete())
+		.await
+		.is_ok()
+	{
+		tracing::info!("Session stopped, waiting for new session.");
+		return;
+	}
+	tracing::error!("Session shutdown timed out after {SESSION_SHUTDOWN_TIMEOUT_SECS}s.");
+	if requested {
+		// Leave no orphaned tasks and resources behind.
+		tracing::error!("Triggering application shutdown.");
+		let _ = shutdown.trigger_shutdown(ShutdownReason::SessionManagerShutdown);
+	}
+}
+
+/// Drop a value that owns an application. That waits for the application to exit, which would hold
+/// up the other tasks of a runtime thread.
+async fn drop_in_background(value: impl Send + 'static) {
+	let _ = tokio::task::spawn_blocking(move || drop(value)).await;
 }
 
 /// Trigger `stop` when the session's play deadline passes.
@@ -869,30 +924,6 @@ async fn stop_without_client(
 				}
 			},
 		}
-	}
-}
-
-/// Wait for the session to shut down within the given timeout.
-///
-/// If the session does not shut down in time, triggers a global application
-/// shutdown to prevent orphaned tasks and resource leaks.
-async fn wait_for_session_shutdown(
-	stop: &ShutdownManager<SessionShutdownReason>,
-	shutdown: &ShutdownManager<ShutdownReason>,
-	timeout_secs: u64,
-) -> Result<(), ()> {
-	match tokio::time::timeout(
-		std::time::Duration::from_secs(timeout_secs),
-		stop.wait_shutdown_complete(),
-	)
-	.await
-	{
-		Ok(_) => Ok(()),
-		Err(_) => {
-			tracing::error!("Session shutdown timed out after {timeout_secs}s — triggering application shutdown.");
-			let _ = shutdown.trigger_shutdown(ShutdownReason::SessionManagerShutdown);
-			Err(())
-		},
 	}
 }
 
