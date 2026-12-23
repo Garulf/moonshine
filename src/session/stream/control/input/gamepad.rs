@@ -4,10 +4,9 @@ use inputtino::{
 };
 use serde::{Deserialize, Serialize};
 use strum_macros::FromRepr;
-use tokio::sync::mpsc;
 
 use crate::session::stream::control::{
-	FeedbackCommand,
+	FeedbackCommand, FeedbackSender,
 	feedback::{EnableMotionEventCommand, RumbleCommand, SetLedCommand, TriggerEffectCommand},
 };
 
@@ -350,11 +349,7 @@ impl Gamepad {
 	/// `device_tag` becomes the start of the pad's `phys`, so the udev rule and the sandbox's device
 	/// task can recognize the session's pads. `uniq` keeps the MAC-like form, so the pad's identity
 	/// (Steam's saved settings, SDL's serial) stays the same.
-	pub async fn new(
-		info: &GamepadInfo,
-		feedback_tx: mpsc::Sender<FeedbackCommand>,
-		device_tag: &str,
-	) -> Result<Self, ()> {
+	pub async fn new(info: &GamepadInfo, feedback_tx: FeedbackSender, device_tag: &str) -> Result<Self, ()> {
 		let uniq = format!("00:11:22:33:{:02x}", info.index);
 		let phys = format!("{device_tag}{}", info.index);
 		// The udev rule recognizes the sandbox's input nodes by this name: inputtino does not set
@@ -389,7 +384,7 @@ impl Gamepad {
 					let feedback_tx = feedback_tx.clone();
 					let index = info.index;
 					move |r, g, b| {
-						let _ = feedback_tx.blocking_send(FeedbackCommand::SetLed(SetLedCommand {
+						feedback_tx.send(FeedbackCommand::SetLed(SetLedCommand {
 							id: index as u16,
 							rgb: (r as u8, g as u8, b as u8),
 						}));
@@ -416,7 +411,7 @@ impl Gamepad {
 
 						// tracing::info!("Trigger effect: {:?} {:?} {:?} {:?}", type_left, type_right, left, right);
 
-						let _ = feedback_tx.blocking_send(FeedbackCommand::TriggerEffect(TriggerEffectCommand {
+						feedback_tx.send(FeedbackCommand::TriggerEffect(TriggerEffectCommand {
 							id: index as u16,
 							trigger_event_flags,
 							type_left,
@@ -428,20 +423,16 @@ impl Gamepad {
 				});
 
 				// Enable gyro and accelerometer events.
-				let _ = feedback_tx
-					.send(FeedbackCommand::EnableMotionEvent(EnableMotionEventCommand {
-						id: info.index as u16,
-						report_rate: 100,
-						motion_type: JoypadMotionType::ACCELERATION as u8,
-					}))
-					.await;
-				let _ = feedback_tx
-					.send(FeedbackCommand::EnableMotionEvent(EnableMotionEventCommand {
-						id: info.index as u16,
-						report_rate: 100,
-						motion_type: JoypadMotionType::GYROSCOPE as u8,
-					}))
-					.await;
+				feedback_tx.send(FeedbackCommand::EnableMotionEvent(EnableMotionEventCommand {
+					id: info.index as u16,
+					report_rate: 100,
+					motion_type: JoypadMotionType::ACCELERATION as u8,
+				}));
+				feedback_tx.send(FeedbackCommand::EnableMotionEvent(EnableMotionEventCommand {
+					id: info.index as u16,
+					report_rate: 100,
+					motion_type: JoypadMotionType::GYROSCOPE as u8,
+				}));
 
 				Joypad::PS5(gamepad)
 			},
@@ -450,11 +441,10 @@ impl Gamepad {
 			),
 		};
 
-		let feedback_tx_for_rumble = feedback_tx.clone();
 		gamepad.set_on_rumble({
 			let index = info.index;
 			move |low_frequency, high_frequency| {
-				let _ = feedback_tx_for_rumble.blocking_send(FeedbackCommand::Rumble(RumbleCommand {
+				feedback_tx.send(FeedbackCommand::Rumble(RumbleCommand {
 					id: index as u16,
 					low_frequency: low_frequency as u16,
 					high_frequency: high_frequency as u16,

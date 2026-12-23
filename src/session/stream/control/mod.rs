@@ -5,12 +5,14 @@ use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
 use tokio::sync::watch;
 use tokio_enet::{Event, Host, HostConfig, Packet, PacketMode, PeerState};
 
 use self::input::gamepad::GamepadConfig;
-pub(crate) use self::{feedback::FeedbackCommand, input::InputHandler};
+pub(crate) use self::{
+	feedback::{FeedbackCommand, FeedbackReceiver, FeedbackSender, feedback_channel},
+	input::InputHandler,
+};
 use crate::crypto::{decrypt, encrypt};
 use crate::session::SessionContext;
 use crate::session::SessionKeysReceiver;
@@ -405,6 +407,7 @@ impl ControlStream {
 				hdr_metadata_rx,
 				keepalive,
 				kick,
+				feedback_channel(),
 			)
 			.await;
 		});
@@ -521,6 +524,7 @@ async fn run_control_loop(
 	mut hdr_metadata_rx: watch::Receiver<HdrModeState>,
 	keepalive: KeepAlive,
 	kick: Arc<AtomicBool>,
+	(feedback_tx, mut feedback_rx): (FeedbackSender, FeedbackReceiver),
 ) {
 	// Trigger session shutdown when the control stream stops.
 	let _session_stop_token = stop_session_manager.trigger_shutdown_token(SessionShutdownReason::ControlStreamStopped);
@@ -528,9 +532,6 @@ async fn run_control_loop(
 
 	keepalive.touch();
 	let timeout = Duration::from_secs(stream_timeout);
-
-	// Create a channel over which we can receive feedback messages to send to the connected client.
-	let (feedback_tx, mut feedback_rx) = mpsc::channel::<FeedbackCommand>(10);
 
 	// Sequence number of feedback messages.
 	let mut sequence_number = 0u32;
@@ -564,10 +565,9 @@ async fn run_control_loop(
 			sequence_number += 1;
 		}
 
-		// Check for feedback messages.
-		if let Ok(command) = feedback_rx.try_recv()
-			&& let Some(peer_id) = connected_peer
-		{
+		// Send all waiting feedback together. Without a client it is dropped.
+		for command in feedback_rx.drain() {
+			let Some(peer_id) = connected_peer else { break };
 			tracing::debug!("Sending control feedback command: {command:?}");
 			let payload = command.as_packet();
 			let key = context.keys_rx.borrow().remote_input_key.clone();
@@ -577,7 +577,14 @@ async fn run_control_loop(
 
 		// Neither a network error nor a stray packet may end the session, because the game ends
 		// with it. If the client is really gone, the timeout above stops the session.
-		let serviced = host.service(Duration::from_millis(10)).await;
+		//
+		// New feedback interrupts the wait. That is safe: `service` waits for a packet then, or for
+		// room in the socket's send buffer, and ENet repeats what a full buffer loses.
+		let serviced = tokio::select! {
+			biased;
+			serviced = host.service(Duration::from_millis(10)) => serviced,
+			() = feedback_rx.ready() => Ok(None),
+		};
 		if let Err(e) = &serviced
 			&& !network_failing
 		{
@@ -732,85 +739,208 @@ async fn run_control_loop(
 mod tests {
 	use super::*;
 
+	const KEY: [u8; 16] = [0; 16];
+
+	fn new_host() -> Host {
+		Host::new(HostConfig {
+			address: Some("127.0.0.1:0".parse().unwrap()),
+			peer_count: 1,
+			channel_limit: 0x30,
+			..Default::default()
+		})
+		.unwrap()
+	}
+
+	/// A running control loop and what the session keeps of it.
+	struct TestStream {
+		address: SocketAddr,
+		feedback: FeedbackSender,
+		keepalive: KeepAlive,
+		stop: ShutdownManager<SessionShutdownReason>,
+	}
+
+	impl TestStream {
+		fn start() -> Self {
+			let stop = ShutdownManager::new();
+			let host = new_host();
+			let address = host.local_addr().unwrap();
+			let input = InputHandler::new(
+				CompositorInput::new(1920, 1080),
+				stop.clone(),
+				GamepadConfig::default(),
+				"test".to_string(),
+			)
+			.unwrap();
+			let keys = watch::channel(crate::session::SessionKeyData {
+				remote_input_key: KEY.to_vec(),
+				remote_input_key_id: 0,
+			});
+			let hdr = watch::channel(HdrModeState {
+				enabled: false,
+				metadata: None,
+			});
+			let keepalive = KeepAlive::new();
+			let (feedback, feedback_rx) = feedback_channel();
+			tokio::spawn(run_control_loop(
+				60,
+				host,
+				VideoStreamHandle::for_tests(),
+				StartSignal::new(),
+				ControlStreamContext {
+					keys_rx: keys.1,
+					hdr: false,
+				},
+				Arc::new(input),
+				stop.clone(),
+				hdr.1,
+				keepalive.clone(),
+				Arc::new(AtomicBool::new(false)),
+				(feedback.clone(), feedback_rx),
+			));
+			Self {
+				address,
+				feedback,
+				keepalive,
+				stop,
+			}
+		}
+
+		/// Ping, and wait until the host has handled that and everything before it.
+		async fn ping(&self, client: &mut TestClient) {
+			let sent = Instant::now();
+			client.send(&[0x00, 0x02, 0x00, 0x00]);
+			client
+				.wait_for("the ping", |_| {
+					let since_sent = sent.elapsed();
+					self.keepalive.elapsed() < since_sent
+				})
+				.await;
+		}
+	}
+
+	impl Drop for TestStream {
+		fn drop(&mut self) {
+			let _ = self.stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown);
+		}
+	}
+
+	struct TestClient {
+		host: Host,
+		peer: tokio_enet::PeerId,
+	}
+
+	impl TestClient {
+		async fn connect(address: SocketAddr) -> Self {
+			let mut host = new_host();
+			let peer = host.connect(address, 1, 0).unwrap();
+			let mut client = Self { host, peer };
+			client
+				.wait_for("the connection", |event| matches!(event, Some(Event::Connect { .. })))
+				.await;
+			client
+		}
+
+		fn send(&mut self, data: &[u8]) {
+			let packet = Packet::new(data, PacketMode::ReliableSequenced);
+			self.host.peer_mut(self.peer).unwrap().send(0, packet).unwrap();
+		}
+
+		/// Service the connection until `done`, which gets every event and also runs without one.
+		async fn wait_for(&mut self, what: &str, mut done: impl FnMut(Option<Event>) -> bool) {
+			tokio::time::timeout(Duration::from_secs(20), async {
+				while !done(self.host.service(Duration::from_millis(10)).await.unwrap()) {}
+			})
+			.await
+			.unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+		}
+	}
+
+	/// Forward datagrams between a client and `host`, except those to the client that `pass`
+	/// refuses. Returns the address to connect to.
+	async fn relay(host: SocketAddr, mut pass: impl FnMut(&[u8]) -> bool + Send + 'static) -> SocketAddr {
+		let client_side = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let host_side = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		host_side.connect(host).await.unwrap();
+		let address = client_side.local_addr().unwrap();
+		tokio::spawn(async move {
+			let mut client = None;
+			let (mut to_host, mut to_client) = ([0; 2048], [0; 2048]);
+			loop {
+				tokio::select! {
+					Ok((length, from)) = client_side.recv_from(&mut to_host) => {
+						client = Some(from);
+						let _ = host_side.send(&to_host[..length]).await;
+					},
+					Ok(length) = host_side.recv(&mut to_client) => {
+						if let Some(client) = client && pass(&to_client[..length]) {
+							let _ = client_side.send_to(&to_client[..length], client).await;
+						}
+					},
+				}
+			}
+		});
+		address
+	}
+
+	fn rumble(strength: u16) -> FeedbackCommand {
+		FeedbackCommand::Rumble(feedback::RumbleCommand {
+			id: 0,
+			low_frequency: strength,
+			high_frequency: strength,
+		})
+	}
+
+	/// Longer than ENet's own messages, shorter than an encrypted rumble message.
+	const FEEDBACK_DATAGRAM: usize = 40;
+
+	#[tokio::test]
+	async fn waiting_feedback_goes_out_together() {
+		let stream = TestStream::start();
+		let datagrams = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let connected = Arc::new(AtomicBool::new(false));
+		let address = relay(stream.address, {
+			let (datagrams, connected) = (datagrams.clone(), connected.clone());
+			move |data| {
+				if connected.load(Ordering::Relaxed) && data.len() > FEEDBACK_DATAGRAM {
+					datagrams.fetch_add(1, Ordering::Relaxed);
+				}
+				true
+			}
+		})
+		.await;
+		let mut client = TestClient::connect(address).await;
+		stream.ping(&mut client).await;
+		connected.store(true, Ordering::Relaxed);
+
+		const COMMANDS: u16 = 20;
+		for strength in 0..COMMANDS {
+			stream.feedback.send(rumble(strength));
+		}
+		let mut received = 0;
+		client
+			.wait_for("the feedback", |event| {
+				received += matches!(event, Some(Event::Receive { .. })) as u16;
+				received == COMMANDS
+			})
+			.await;
+		let datagrams = datagrams.load(Ordering::Relaxed);
+		assert!(datagrams < 5, "{datagrams} datagrams for {COMMANDS} commands");
+	}
+
 	#[tokio::test]
 	async fn a_stray_packet_does_not_end_the_session() {
-		let stop = ShutdownManager::new();
-		let loopback = "127.0.0.1:0".parse().unwrap();
-		let new_host = || {
-			Host::new(HostConfig {
-				address: Some(loopback),
-				peer_count: 1,
-				channel_limit: 0x30,
-				..Default::default()
-			})
-			.unwrap()
-		};
-		let host = new_host();
-		let address = host.local_addr().unwrap();
-		let input = InputHandler::new(
-			CompositorInput::new(1920, 1080),
-			stop.clone(),
-			GamepadConfig::default(),
-			"test".to_string(),
-		)
-		.unwrap();
-		let keys = watch::channel(crate::session::SessionKeyData {
-			remote_input_key: vec![0; 16],
-			remote_input_key_id: 0,
-		});
-		let hdr = watch::channel(HdrModeState {
-			enabled: false,
-			metadata: None,
-		});
-		let keepalive = KeepAlive::new();
-		tokio::spawn(run_control_loop(
-			60,
-			host,
-			VideoStreamHandle::for_tests(),
-			StartSignal::new(),
-			ControlStreamContext {
-				keys_rx: keys.1,
-				hdr: false,
-			},
-			Arc::new(input),
-			stop.clone(),
-			hdr.1,
-			keepalive.clone(),
-			Arc::new(AtomicBool::new(false)),
-		));
+		let stream = TestStream::start();
+		let mut client = TestClient::connect(stream.address).await;
 
-		let mut client = new_host();
-		let peer = client.connect(address, 1, 0).unwrap();
-		tokio::time::timeout(Duration::from_secs(5), async {
-			while !matches!(
-				client.service(Duration::from_millis(10)).await,
-				Ok(Some(Event::Connect { .. }))
-			) {}
-		})
-		.await
-		.expect("client could not connect");
-
-		const QUIET: Duration = Duration::from_millis(500);
-		tokio::time::sleep(QUIET * 2).await;
-		let ping = [0x00, 0x02, 0x00, 0x00];
 		for data in [
 			&[0xff_u8, 0xff, 0x00, 0x00][..],
 			&[0x00][..],
 			&[0x06, 0x02, 0x00, 0x00][..],
-			&ping[..],
 		] {
-			let packet = Packet::new(data, PacketMode::ReliableSequenced);
-			client.peer_mut(peer).unwrap().send(0, packet).unwrap();
+			client.send(data);
 		}
-		tokio::time::timeout(Duration::from_secs(5), async {
-			while keepalive.elapsed() >= QUIET {
-				let _ = client.service(Duration::from_millis(10)).await;
-			}
-		})
-		.await
-		.expect("the ping after the stray packets was not handled");
-		assert!(!stop.is_shutdown_triggered());
-		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
+		stream.ping(&mut client).await;
+		assert!(!stream.stop.is_shutdown_triggered());
 	}
 
 	#[test]

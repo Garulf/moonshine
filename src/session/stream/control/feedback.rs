@@ -1,4 +1,72 @@
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use tokio::sync::Notify;
+
 use crate::session::stream::control::ControlMessageType;
+
+/// With this many commands waiting, a new one replaces those that it makes obsolete.
+const QUEUE_LENGTH: usize = 32;
+
+/// The feedback that waits for the client.
+#[derive(Default)]
+struct FeedbackQueue {
+	commands: Mutex<VecDeque<FeedbackCommand>>,
+	added: Notify,
+}
+
+impl FeedbackQueue {
+	fn commands(&self) -> MutexGuard<'_, VecDeque<FeedbackCommand>> {
+		self.commands.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+}
+
+pub(crate) fn feedback_channel() -> (FeedbackSender, FeedbackReceiver) {
+	let queue = Arc::new(FeedbackQueue::default());
+	(FeedbackSender(queue.clone()), FeedbackReceiver(queue))
+}
+
+/// Queues feedback without ever blocking: the threads that use it answer the game's force feedback.
+#[derive(Clone)]
+pub(crate) struct FeedbackSender(Arc<FeedbackQueue>);
+
+impl FeedbackSender {
+	pub fn send(&self, command: FeedbackCommand) {
+		let mut commands = self.0.commands();
+		if commands.len() >= QUEUE_LENGTH {
+			commands.retain(|waiting| !command.replaces(waiting));
+		}
+		commands.push_back(command);
+		drop(commands);
+		self.0.added.notify_one();
+	}
+}
+
+pub(crate) struct FeedbackReceiver(Arc<FeedbackQueue>);
+
+impl FeedbackReceiver {
+	/// Take all commands that wait, in order.
+	pub fn drain(&mut self) -> VecDeque<FeedbackCommand> {
+		std::mem::take(&mut *self.0.commands())
+	}
+
+	/// Wait until a command waits.
+	pub async fn ready(&mut self) {
+		while self.0.commands().is_empty() {
+			self.0.added.notified().await;
+		}
+	}
+
+	/// Wait for the next command.
+	pub async fn recv(&mut self) -> FeedbackCommand {
+		loop {
+			self.ready().await;
+			if let Some(command) = self.0.commands().pop_front() {
+				return command;
+			}
+		}
+	}
+}
 
 #[derive(Debug)]
 pub(crate) enum FeedbackCommand {
@@ -9,6 +77,22 @@ pub(crate) enum FeedbackCommand {
 }
 
 impl FeedbackCommand {
+	/// Whether a client that gets this command has no use for the earlier one.
+	fn replaces(&self, earlier: &FeedbackCommand) -> bool {
+		match (self, earlier) {
+			(Self::Rumble(new), Self::Rumble(old)) => new.id == old.id,
+			(Self::SetLed(new), Self::SetLed(old)) => new.id == old.id,
+			(Self::EnableMotionEvent(new), Self::EnableMotionEvent(old)) => {
+				new.id == old.id && new.motion_type == old.motion_type
+			},
+			// The flags tell which triggers the effect is for.
+			(Self::TriggerEffect(new), Self::TriggerEffect(old)) => {
+				new.id == old.id && old.trigger_event_flags & !new.trigger_event_flags == 0
+			},
+			_ => false,
+		}
+	}
+
 	pub fn as_packet(&self) -> Vec<u8> {
 		match self {
 			FeedbackCommand::Rumble(command) => command.as_packet().to_vec(),
@@ -150,5 +234,65 @@ impl TriggerEffectCommand {
 		buffer[19..29].copy_from_slice(&self.right);
 
 		buffer
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn rumble(id: u16, strength: u16) -> FeedbackCommand {
+		FeedbackCommand::Rumble(RumbleCommand {
+			id,
+			low_frequency: strength,
+			high_frequency: strength,
+		})
+	}
+
+	fn packets(receiver: &mut FeedbackReceiver) -> Vec<Vec<u8>> {
+		receiver.drain().iter().map(FeedbackCommand::as_packet).collect()
+	}
+
+	/// Nobody reads the queue here, so a sender that waits for room would hang.
+	#[test]
+	fn a_full_queue_keeps_the_latest_rumble_of_each_pad() {
+		let (sender, mut receiver) = feedback_channel();
+		sender.send(rumble(1, 0));
+		for strength in 1..1000 {
+			sender.send(rumble(0, strength));
+		}
+		sender.send(rumble(0, 0));
+
+		let packets = packets(&mut receiver);
+		assert!(packets.len() <= QUEUE_LENGTH);
+		assert_eq!(packets.first(), Some(&rumble(1, 0).as_packet()));
+		assert_eq!(packets.last(), Some(&rumble(0, 0).as_packet()));
+	}
+
+	#[test]
+	fn a_short_pulse_is_kept_while_there_is_room() {
+		let (sender, mut receiver) = feedback_channel();
+		sender.send(rumble(0, 100));
+		sender.send(rumble(0, 0));
+		assert_eq!(
+			packets(&mut receiver),
+			[rumble(0, 100).as_packet(), rumble(0, 0).as_packet()]
+		);
+	}
+
+	#[test]
+	fn an_effect_on_one_trigger_does_not_replace_the_other() {
+		let effect = |trigger_event_flags| {
+			FeedbackCommand::TriggerEffect(TriggerEffectCommand {
+				id: 0,
+				trigger_event_flags,
+				type_left: 0,
+				type_right: 0,
+				left: [0; 10],
+				right: [0; 10],
+			})
+		};
+		assert!(!effect(0x04).replaces(&effect(0x08)));
+		assert!(effect(0x0c).replaces(&effect(0x08)));
 	}
 }

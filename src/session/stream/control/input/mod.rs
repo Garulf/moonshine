@@ -21,7 +21,7 @@ use self::{
 	mouse::{MouseButton, MouseMoveAbsolute, MouseMoveRelative, MouseScrollHorizontal, MouseScrollVertical},
 };
 
-use crate::session::stream::control::FeedbackCommand;
+use crate::session::stream::control::{FeedbackCommand, FeedbackSender};
 
 pub(crate) mod gamepad;
 mod keyboard;
@@ -138,7 +138,7 @@ impl InputEvent {
 
 pub(crate) struct InputHandler {
 	compositor: CompositorInput,
-	gamepad_tx: mpsc::Sender<(InputEvent, mpsc::Sender<FeedbackCommand>)>,
+	gamepad_tx: mpsc::Sender<(InputEvent, FeedbackSender)>,
 }
 
 impl InputHandler {
@@ -169,7 +169,7 @@ impl InputHandler {
 		Ok(Self { compositor, gamepad_tx })
 	}
 
-	async fn handle_input(&self, event: InputEvent, feedback: mpsc::Sender<FeedbackCommand>) -> Result<(), ()> {
+	async fn handle_input(&self, event: InputEvent, feedback: FeedbackSender) -> Result<(), ()> {
 		match event {
 			InputEvent::KeyDown(key) => {
 				if let Some(code) = key.to_linux_keycode() {
@@ -251,7 +251,7 @@ impl InputHandler {
 		Ok(())
 	}
 
-	pub async fn handle_raw_input(&self, event: &[u8], feedback: mpsc::Sender<FeedbackCommand>) -> Result<(), ()> {
+	pub async fn handle_raw_input(&self, event: &[u8], feedback: FeedbackSender) -> Result<(), ()> {
 		let event = InputEvent::from_bytes(event)?;
 		self.handle_input(event, feedback).await
 	}
@@ -267,7 +267,7 @@ struct GamepadSlot {
 
 	/// Channel to send feedback commands (rumble, LED, trigger effects, motion)
 	/// back to the client.
-	feedback_tx: mpsc::Sender<FeedbackCommand>,
+	feedback_tx: FeedbackSender,
 
 	/// Gamepad index assigned by the client (0-15).
 	index: u8,
@@ -289,7 +289,7 @@ struct GamepadSlot {
 impl GamepadSlot {
 	async fn new(
 		info: &GamepadInfo,
-		feedback_tx: mpsc::Sender<FeedbackCommand>,
+		feedback_tx: FeedbackSender,
 		config: &GamepadConfig,
 		timer_wake: Arc<Notify>,
 		device_tag: &str,
@@ -361,7 +361,7 @@ impl GamepadSlot {
 	}
 
 	fn send_rumble(&self, low_frequency: u16, high_frequency: u16) {
-		let _ = self.feedback_tx.try_send(FeedbackCommand::Rumble(
+		self.feedback_tx.send(FeedbackCommand::Rumble(
 			crate::session::stream::control::feedback::RumbleCommand {
 				id: self.index as u16,
 				low_frequency,
@@ -372,7 +372,7 @@ impl GamepadSlot {
 }
 
 async fn run_gamepad_handler(
-	mut command_rx: mpsc::Receiver<(InputEvent, mpsc::Sender<FeedbackCommand>)>,
+	mut command_rx: mpsc::Receiver<(InputEvent, FeedbackSender)>,
 	stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	gamepad_config: GamepadConfig,
 	device_tag: String,

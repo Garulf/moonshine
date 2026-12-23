@@ -16,6 +16,7 @@ use tokio::sync::{Notify, mpsc, watch};
 
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::audio::{AudioSink, MicrophonePacket, OpusStreamConfig};
+use crate::session::stream::control::feedback_channel;
 use crate::session::stream::video::{EncodedFrame, VideoFormat, VideoSink};
 use crate::session::{ActiveSession, SessionControls};
 
@@ -202,7 +203,7 @@ async fn run_browser_client(
 	generation: u64,
 	stop: ShutdownManager<SessionShutdownReason>,
 ) {
-	let (feedback_tx, mut feedback_rx) = mpsc::channel(16);
+	let (feedback_tx, mut feedback_rx) = feedback_channel();
 	let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
 	let microphone = controls.audio.microphone().cloned();
 	let mut microphone_wanted = microphone.as_ref().map(|microphone| {
@@ -247,7 +248,7 @@ async fn run_browser_client(
 				},
 				None => break,
 			},
-			Some(feedback) = feedback_rx.recv() => {
+			feedback = feedback_rx.recv() => {
 				let _ = events.try_send(BrowserEvent::Feedback(feedback.as_packet()));
 			},
 			Some(wanted) = microphone_changed(&mut microphone_wanted) => {
