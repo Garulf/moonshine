@@ -118,6 +118,15 @@ enum FlushResult {
 	Dead,
 }
 
+/// How reading from a client's socket ended.
+#[derive(PartialEq, Eq)]
+enum ReadEnd {
+	/// Everything that arrived is handled.
+	Drained,
+	/// The client closed its connection.
+	Closed,
+}
+
 impl Client {
 	fn stream_owner(&self, channel: u32) -> log::StreamOwner<'_> {
 		log::StreamOwner {
@@ -299,6 +308,36 @@ impl PulseServer {
 		microphone: Option<Microphone>,
 		stop: ShutdownManager<SessionShutdownReason>,
 	) -> Result<(), Error> {
+		let server = Self::new(
+			listener,
+			sink_channels,
+			packet_duration_ms,
+			frame_tx,
+			frame_recycle_rx,
+			microphone,
+		)?;
+
+		std::thread::Builder::new()
+			.name("pulse-server".to_string())
+			.spawn(move || {
+				if let Err(e) = server.run(stop.clone()) {
+					tracing::error!("PulseServer error: {e}");
+					let _ = stop.trigger_shutdown(SessionShutdownReason::PulseServerStopped);
+				}
+			})
+			.expect("Failed to spawn pulse server thread");
+
+		Ok(())
+	}
+
+	fn new(
+		listener: std::os::unix::net::UnixListener,
+		sink_channels: AudioChannels,
+		packet_duration_ms: u32,
+		frame_tx: crossbeam_channel::Sender<AudioFrame>,
+		frame_recycle_rx: crossbeam_channel::Receiver<AudioFrame>,
+		microphone: Option<Microphone>,
+	) -> Result<Self, Error> {
 		listener.set_nonblocking(true)?;
 		let listener = UnixListener::from_std(listener);
 		let poll = mio::Poll::new()?;
@@ -365,7 +404,7 @@ impl PulseServer {
 
 		dummy_sink.formats[0] = default_format_info.clone();
 
-		let server = Self {
+		Ok(Self {
 			listener,
 			poll,
 			clock,
@@ -392,19 +431,7 @@ impl PulseServer {
 			microphone_samples: vec![0.0; (MICROPHONE_RATE / clock_rate_hz) as usize],
 			microphone,
 			epoch: time::Instant::now(),
-		};
-
-		std::thread::Builder::new()
-			.name("pulse-server".to_string())
-			.spawn(move || {
-				if let Err(e) = server.run(stop.clone()) {
-					tracing::error!("PulseServer error: {e}");
-					let _ = stop.trigger_shutdown(SessionShutdownReason::PulseServerStopped);
-				}
-			})
-			.expect("Failed to spawn pulse server thread");
-
-		Ok(())
+		})
 	}
 
 	fn run(mut self, stop: ShutdownManager<SessionShutdownReason>) -> Result<(), Error> {
@@ -444,7 +471,7 @@ impl PulseServer {
 						}
 					},
 					LISTENER => loop {
-						let (mut socket, _) = match self.listener.accept() {
+						let (socket, _) = match self.listener.accept() {
 							Ok(conn) => conn,
 							Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
 							Err(e) => return Err(e.into()),
@@ -455,24 +482,7 @@ impl PulseServer {
 
 						tracing::debug!("PulseAudio client connected (id={})", id);
 
-						self.poll
-							.registry()
-							.register(&mut socket, token, mio::Interest::READABLE)?;
-
-						self.clients.insert(
-							token,
-							Client {
-								id,
-								socket,
-								protocol_version: pulse::MAX_VERSION,
-								props: None,
-								incoming: BytesMut::new(),
-								outgoing: BytesMut::new(),
-								writable_registered: false,
-								playback_streams: BTreeMap::new(),
-								record_streams: BTreeMap::new(),
-							},
-						);
+						self.add_client(token, id, socket)?;
 					},
 					client_token if event.is_read_closed() => {
 						self.remove_client(client_token);
@@ -492,8 +502,30 @@ impl PulseServer {
 		}
 	}
 
+	fn add_client(&mut self, token: mio::Token, id: u32, mut socket: mio::net::UnixStream) -> Result<(), Error> {
+		self.poll
+			.registry()
+			.register(&mut socket, token, mio::Interest::READABLE)?;
+
+		self.clients.insert(
+			token,
+			Client {
+				id,
+				socket,
+				protocol_version: pulse::MAX_VERSION,
+				props: None,
+				incoming: BytesMut::new(),
+				outgoing: BytesMut::new(),
+				writable_registered: false,
+				playback_streams: BTreeMap::new(),
+				record_streams: BTreeMap::new(),
+			},
+		);
+		Ok(())
+	}
+
 	fn recv(&mut self, client_token: mio::Token) -> Result<(), Error> {
-		let result = (|| -> Result<(), Error> {
+		let result = (|| -> Result<ReadEnd, Error> {
 			let client = self.clients.get_mut(&client_token).unwrap();
 
 			let mut read_size = 8192;
@@ -504,8 +536,9 @@ impl PulseServer {
 				let n = match client.socket.read(&mut client.incoming[off..]) {
 					Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
 						client.incoming.truncate(off);
-						return Ok(());
+						return Ok(ReadEnd::Drained);
 					},
+					Ok(0) => return Ok(ReadEnd::Closed),
 					v => v.map_err(|e| -> Error { format!("recv error: {e}").into() })?,
 				};
 
@@ -581,9 +614,12 @@ impl PulseServer {
 		if result.is_ok() {
 			self.flush_client(client_token);
 		}
+		if matches!(result, Ok(ReadEnd::Closed)) {
+			self.remove_client(client_token);
+		}
 		self.update_microphone_wanted();
 
-		result
+		result.map(|_| ())
 	}
 
 	/// Tell the client whether an app records: one has a record stream that is not corked.
@@ -861,6 +897,48 @@ mod tests {
 
 	use super::*;
 	use crate::session::stream::audio::microphone::MicrophonePacket;
+
+	const CLIENT: mio::Token = mio::Token(1024);
+
+	/// A server without a clock thread, whose only client is the other end of the returned socket.
+	fn server_with_client() -> (PulseServer, std::os::unix::net::UnixStream) {
+		let dir = tempfile::tempdir().unwrap();
+		let listener = std::os::unix::net::UnixListener::bind(dir.path().join("native")).unwrap();
+		let (frame_tx, _) = crossbeam_channel::bounded(3);
+		let (_, frame_recycle_rx) = crossbeam_channel::bounded(3);
+		let mut server =
+			PulseServer::new(listener, AudioChannels::Stereo, 5, frame_tx, frame_recycle_rx, None).unwrap();
+
+		let (socket, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+		socket.set_nonblocking(true).unwrap();
+		server
+			.add_client(CLIENT, 1, mio::net::UnixStream::from_std(socket))
+			.unwrap();
+		(server, peer)
+	}
+
+	/// The end of the stream can come with the last message, before epoll reports the hang-up.
+	#[test]
+	fn a_client_that_closes_after_its_last_message_is_answered_and_removed() {
+		let (mut server, mut peer) = server_with_client();
+		pulse::write_command_message(&mut peer, 7, &pulse::Command::Stat, pulse::MAX_VERSION).unwrap();
+		peer.write_all(&[0; 3]).unwrap();
+		peer.shutdown(std::net::Shutdown::Write).unwrap();
+
+		let (done_tx, done_rx) = std::sync::mpsc::channel();
+		std::thread::spawn(move || {
+			let result = server.recv(CLIENT);
+			let _ = done_tx.send((result.is_ok(), server.clients.is_empty()));
+		});
+		let (ok, removed) = done_rx
+			.recv_timeout(Duration::from_secs(20))
+			.expect("the server never finished reading");
+		assert!(ok && removed);
+
+		let mut answer = std::io::BufReader::new(peer);
+		let (seq, _) = pulse::read_reply_message::<pulse::StatInfo>(&mut answer, pulse::MAX_VERSION).unwrap();
+		assert_eq!(seq, 7);
+	}
 
 	/// A real PulseAudio client records the microphone: `parecord` (skipped when it is not
 	/// installed) records a tone that arrives as Opus packets, and the client learns that an
