@@ -72,7 +72,8 @@ pub struct VideoStreamConfig {
 	/// Keyframes are sent at the same rate. The frames after a large one wait
 	/// for it, and when more than a few wait, new captures are dropped before
 	/// they are encoded. A rate that is too low for the stream's bitrate is
-	/// raised to what the stream needs. Streams to a browser are not affected.
+	/// raised to what the stream needs, also when the client changes the bitrate
+	/// while streaming. Streams to a browser are not affected.
 	#[serde(default)]
 	pub send_rate_mbps: u32,
 
@@ -239,15 +240,7 @@ fn pacing_rate(config: &VideoStreamConfig, bitrate: usize) -> Option<u64> {
 	let configured = u64::from(config.send_rate_mbps) * 1_000_000;
 	let with_fec = bitrate as u64 * (100 + u64::from(config.fec_percentage)) / 100;
 	// A quarter more covers the packet headers and lets frames behind a large one catch up.
-	let needed = with_fec * 5 / 4;
-	if configured < needed {
-		tracing::warn!(
-			"send_rate_mbps {} is too low for this stream, sending at {} kb/s instead.",
-			config.send_rate_mbps,
-			needed / 1_000
-		);
-	}
-	Some(configured.max(needed))
+	Some(configured.max(with_fec * 5 / 4))
 }
 
 /// Average frames a keyframe burst spans, FEC included, for sizing the
@@ -726,6 +719,13 @@ impl VideoStream {
 			socket
 				.set_pacing(rate)
 				.map_err(|e| tracing::error!("Failed to set up video packet pacing: {e}"))?;
+			if rate > u64::from(config.send_rate_mbps) * 1_000_000 {
+				tracing::warn!(
+					"send_rate_mbps {} is too low for this stream, sending at up to {} kb/s instead.",
+					config.send_rate_mbps,
+					rate / 1_000
+				);
+			}
 			tracing::info!("Sending video packets at {} kb/s.", rate / 1_000);
 		}
 
@@ -765,6 +765,7 @@ impl VideoStream {
 			resume_pending.clone(),
 			stop.clone(),
 			sink_rx.clone(),
+			config.clone(),
 		);
 
 		// Spawn pipeline thread — gated behind start.
@@ -801,6 +802,7 @@ impl VideoStream {
 	}
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_handle_video_packets(
 	mut packet_rx: mpsc::Receiver<PacketBatch>,
 	mut socket: UdpGsoSocket,
@@ -809,6 +811,7 @@ fn spawn_handle_video_packets(
 	resume_pending: Arc<AtomicBool>,
 	stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	mut sink: watch::Receiver<VideoSink>,
+	config: VideoStreamConfig,
 ) {
 	tokio::spawn(async move {
 		if !start.wait(&stop_session_manager).await {
@@ -847,7 +850,7 @@ fn spawn_handle_video_packets(
 							// Taking the batch frees its frame's in-flight slot, so a slow
 							// or paced send doesn't hold back encoding; falling behind
 							// still fills the slots with the batches queued behind it.
-							let (epoch, payload) = batch.into_parts();
+							let (epoch, bitrate, payload) = batch.into_parts();
 							// Frames from before a reset would reach the new client with old
 							// frame numbers, making it drop the reset frames as stale.
 							if epoch < reset_epoch {
@@ -874,6 +877,12 @@ fn spawn_handle_video_packets(
 							if let Some(addr) = client_address {
 								if shards.shard_count() == 0 {
 									continue;
+								}
+
+								// Each frame at the rate for its own bitrate: those still queued when
+								// the client lowers the bitrate are too large for the new rate.
+								if let Some(rate) = pacing_rate(&config, bitrate) {
+									socket.change_pacing(rate);
 								}
 
 								// Sends are wrapped in wrap_cancel so a socket that
@@ -976,6 +985,7 @@ mod tests {
 			Arc::new(AtomicBool::new(false)),
 			stop.clone(),
 			watch::channel(VideoSink::GameStream).1,
+			VideoStreamConfig::default(),
 		);
 
 		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
@@ -1002,6 +1012,7 @@ mod tests {
 			Arc::new(AtomicBool::new(false)),
 			stop.clone(),
 			watch::channel(VideoSink::GameStream).1,
+			VideoStreamConfig::default(),
 		);
 
 		let in_flight = Arc::new(AtomicUsize::new(0));
@@ -1138,10 +1149,15 @@ mod tests {
 		assert_eq!(pacing_rate(&paced_config(10), 20_000_000), Some(35_000_000));
 		assert_eq!(pacing_rate(&paced_config(35), 20_000_000), Some(35_000_000));
 		assert_eq!(pacing_rate(&paced_config(36), 20_000_000), Some(36_000_000));
+		// A lower live bitrate lowers it again, but not below the configured rate.
+		assert_eq!(pacing_rate(&paced_config(10), 8_000_000), Some(14_000_000));
+		assert_eq!(pacing_rate(&paced_config(10), 500_000), Some(10_000_000));
 	}
 
-	/// A started packet handler that paces at `rate`, and its client.
+	/// A started packet handler that was set up to pace at `rate`, in bits per second, for a stream
+	/// with `send_rate_mbps`, and its client.
 	async fn paced_handler(
+		send_rate_mbps: u32,
 		rate: u64,
 	) -> (
 		mpsc::Sender<PacketBatch>,
@@ -1162,6 +1178,7 @@ mod tests {
 			Arc::new(AtomicBool::new(false)),
 			stop.clone(),
 			watch::channel(VideoSink::GameStream).1,
+			paced_config(send_rate_mbps),
 		);
 		let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 		client.send_to(b"PING", address).await.unwrap();
@@ -1174,7 +1191,7 @@ mod tests {
 	async fn paced_frames_queue_up_to_the_in_flight_limit() {
 		use std::sync::atomic::AtomicUsize;
 
-		let (packet_tx, client, _stop) = paced_handler(8_000_000).await;
+		let (packet_tx, client, _stop) = paced_handler(8, 8_000_000).await;
 		let in_flight = Arc::new(AtomicUsize::new(0));
 
 		// A frame that takes half a second to send.
@@ -1203,8 +1220,31 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn frames_are_paced_for_the_bitrate_they_were_encoded_at() {
+		// The stream started at a bitrate that needs far more than the configured rate.
+		let (packet_tx, client, _stop) = paced_handler(8, 1_000_000_000).await;
+
+		// This frame was encoded after the client lowered the bitrate to one that needs less.
+		let start = std::time::Instant::now();
+		packet_tx
+			.try_send(PacketBatch::with_shards(50, 1000, &Default::default()))
+			.unwrap();
+		let mut buf = [0; 2000];
+		tokio::time::timeout(std::time::Duration::from_secs(5), async {
+			for _ in 0..50 {
+				client.recv_from(&mut buf).await.unwrap();
+			}
+		})
+		.await
+		.expect("shards were lost");
+		// 400 kb take 50 ms at 8 Mb/s, and less than a millisecond at the first rate.
+		let elapsed = start.elapsed();
+		assert!(elapsed >= std::time::Duration::from_millis(40), "took {elapsed:?}");
+	}
+
+	#[tokio::test]
 	async fn shutdown_interrupts_a_paced_frame() {
-		let (packet_tx, client, stop) = paced_handler(8_000_000).await;
+		let (packet_tx, client, stop) = paced_handler(8, 8_000_000).await;
 
 		// A frame that takes 10 s to send.
 		packet_tx

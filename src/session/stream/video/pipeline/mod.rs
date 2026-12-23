@@ -272,6 +272,8 @@ struct FrameContext {
 	hdr_metadata: Option<HdrMetadata>,
 	/// The color space of the captured frame; `None` for the IDR re-encode path.
 	content: Option<FrameColorSpace>,
+	/// The bitrate the encoder was set to for this frame, in bits per second.
+	bitrate: usize,
 }
 
 /// Message from the encoding thread to the packet consumer thread, in
@@ -306,6 +308,7 @@ struct InFlightGuard(Arc<AtomicUsize>);
 /// limit.
 pub(super) struct PacketBatch {
 	epoch: u32,
+	bitrate: usize,
 	payload: BatchPayload,
 	in_flight: InFlightGuard,
 }
@@ -320,13 +323,14 @@ pub(super) enum BatchPayload {
 
 impl PacketBatch {
 	/// Release the frame's in-flight slot and return the reset epoch the frame
-	/// was packetized in (see [`ConsumerMessage::ResetCounters`]) and its payload.
+	/// was packetized in (see [`ConsumerMessage::ResetCounters`]), the bitrate it
+	/// was encoded at, and its payload.
 	///
 	/// The slot is released here, when the sender dequeues the batch, not when
 	/// its shards are sent or leave the host.
-	pub(super) fn into_parts(self) -> (u32, BatchPayload) {
+	pub(super) fn into_parts(self) -> (u32, usize, BatchPayload) {
 		drop(self.in_flight);
-		(self.epoch, self.payload)
+		(self.epoch, self.bitrate, self.payload)
 	}
 
 	/// An empty batch holding a new in-flight slot, as the encoding thread and
@@ -344,6 +348,7 @@ impl PacketBatch {
 		in_flight.fetch_add(1, Ordering::Relaxed);
 		Self {
 			epoch: 0,
+			bitrate: 0,
 			payload: BatchPayload::Shards(ShardBuf::new(count, size, 0).into_batch()),
 			in_flight: InFlightGuard(in_flight.clone()),
 		}
@@ -515,6 +520,7 @@ async fn run_packet_consumer(
 		// video-pipeline shutdown token and tears the session down.
 		let batch = PacketBatch {
 			epoch: reset_epoch,
+			bitrate: frame_context.bitrate,
 			payload,
 			in_flight: in_flight_slot,
 		};
@@ -952,6 +958,7 @@ impl VideoPipelineInner {
 			invalidate_request_rx,
 			reset_request_rx,
 			bitrate,
+			ctx.bitrate,
 			self.config.rate_control,
 		);
 
@@ -994,6 +1001,7 @@ impl VideoPipelineInner {
 									inject_hdr,
 									hdr_metadata: last_hdr_state.metadata,
 									content: None,
+									bitrate: requests.encoder_bitrate(),
 								};
 								// Count this frame in flight; released when the network sender takes
 								// it or the consumer drops it.
@@ -1210,6 +1218,7 @@ impl VideoPipelineInner {
 							inject_hdr,
 							hdr_metadata: last_hdr_state.metadata,
 							content: Some(content),
+							bitrate: requests.encoder_bitrate(),
 						};
 						// Count this frame in flight; released when the network sender takes
 						// it or the consumer drops it.

@@ -70,6 +70,8 @@ pub(super) struct EncoderRequests {
 	reset: broadcast::Receiver<u32>,
 	/// In bits per second.
 	bitrate: watch::Receiver<usize>,
+	/// The bitrate the encoder is set to, in bits per second.
+	encoder_bitrate: usize,
 	rate_control_mode: RateControlMode,
 	/// The display order the next submitted frame will carry.
 	submitted_count: u64,
@@ -88,6 +90,7 @@ impl EncoderRequests {
 		invalidate: broadcast::Receiver<(u32, u32)>,
 		reset: broadcast::Receiver<u32>,
 		bitrate: watch::Receiver<usize>,
+		encoder_bitrate: usize,
 		rate_control_mode: RateControlMode,
 	) -> Self {
 		Self {
@@ -95,6 +98,7 @@ impl EncoderRequests {
 			invalidate,
 			reset,
 			bitrate,
+			encoder_bitrate,
 			rate_control_mode,
 			submitted_count: 0,
 			frame_number_base: 0,
@@ -120,6 +124,11 @@ impl EncoderRequests {
 	/// Whether the last frame must be sent again if no new one comes.
 	pub fn answer_due(&self) -> bool {
 		self.answer_due
+	}
+
+	/// The bitrate the next submitted frame is encoded at, in bits per second.
+	pub fn encoder_bitrate(&self) -> usize {
+		self.encoder_bitrate
 	}
 
 	/// A frame was submitted to the encoder.
@@ -208,7 +217,10 @@ impl EncoderRequests {
 		}
 		let bitrate = *self.bitrate.borrow_and_update();
 		match encoder.set_rate_control(rate_control(self.rate_control_mode, bitrate)) {
-			Ok(()) => tracing::info!("Encoding video at {} kb/s from now on.", bitrate / 1_000),
+			Ok(()) => {
+				self.encoder_bitrate = bitrate;
+				tracing::info!("Encoding video at {} kb/s from now on.", bitrate / 1_000);
+			},
 			Err(e) => tracing::warn!("Failed to change the video bitrate to {} kb/s: {e}", bitrate / 1_000),
 		}
 	}
@@ -224,6 +236,7 @@ mod tests {
 		/// The first lost display order of each invalidation.
 		invalidations: Vec<u64>,
 		rate_controls: Vec<RateControl>,
+		keeps_its_bitrate: bool,
 	}
 
 	impl RequestTarget for FakeEncoder {
@@ -237,6 +250,9 @@ mod tests {
 		}
 
 		fn set_rate_control(&mut self, rate_control: RateControl) -> Result<(), PixelForgeError> {
+			if self.keeps_its_bitrate {
+				return Err(PixelForgeError::InvalidInput("too high".to_string()));
+			}
 			self.rate_controls.push(rate_control);
 			Ok(())
 		}
@@ -261,6 +277,7 @@ mod tests {
 			client.invalidate.subscribe(),
 			client.reset.subscribe(),
 			client.bitrate.subscribe(),
+			20_000_000,
 			RateControlMode::Cbr,
 		);
 		(client, requests, FakeEncoder::default())
@@ -315,6 +332,20 @@ mod tests {
 		requests.repeat_failed(&mut encoder);
 		assert!(!requests.answer_due());
 		assert_eq!(encoder.idr_requests, 1);
+	}
+
+	#[test]
+	fn the_encoder_bitrate_is_the_last_one_the_encoder_took() {
+		let (client, mut requests, mut encoder) = client();
+		assert_eq!(requests.encoder_bitrate(), 20_000_000);
+		client.bitrate.send(10_000_000).unwrap();
+		requests.apply_after(&mut encoder, || ());
+		assert_eq!(requests.encoder_bitrate(), 10_000_000);
+
+		encoder.keeps_its_bitrate = true;
+		client.bitrate.send(5_000_000).unwrap();
+		requests.apply_after(&mut encoder, || ());
+		assert_eq!(requests.encoder_bitrate(), 10_000_000);
 	}
 
 	#[test]

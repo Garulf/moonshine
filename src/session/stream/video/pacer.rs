@@ -25,6 +25,15 @@ impl Pacer {
 		})
 	}
 
+	pub fn rate(&self) -> u64 {
+		self.schedule.rate
+	}
+
+	/// Send at `rate` bits per second from the next burst on.
+	pub fn set_rate(&mut self, rate: u64) {
+		self.schedule.rate = rate;
+	}
+
 	/// Start a new frame. The time since the previous frame isn't saved up for this one.
 	pub fn start_frame(&mut self) {
 		self.schedule.start_frame(Instant::now());

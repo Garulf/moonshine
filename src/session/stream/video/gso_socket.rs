@@ -227,6 +227,16 @@ impl UdpGsoSocket {
 		Ok(())
 	}
 
+	/// Change the rate that [`Self::set_pacing`] set. Does nothing without pacing.
+	pub fn change_pacing(&mut self, rate: u64) {
+		if let Some(pacer) = &mut self.pacer
+			&& pacer.rate() != rate
+		{
+			tracing::debug!("Sending video packets at {} kb/s from now on.", rate / 1_000);
+			pacer.set_rate(rate);
+		}
+	}
+
 	/// Receive a datagram (e.g. the client's `PING`).
 	pub async fn recv_from(&self, buf: &mut [u8]) -> std::io::Result<(usize, std::net::SocketAddr)> {
 		self.socket.recv_from(buf).await
