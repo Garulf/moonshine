@@ -7,6 +7,7 @@ mod dmabuf;
 mod encoder;
 mod fence;
 mod hdr_sei;
+mod requests;
 
 use std::os::fd::{AsFd, AsRawFd};
 use std::sync::Arc;
@@ -35,6 +36,7 @@ use crate::session::stream::video::{
 pub(crate) use dmabuf::KcmpProbe;
 use dmabuf::{DmaBufImporter, DmaBufPlane};
 use encoder::{PendingPacket, PyroWaveStream, StreamEncoder};
+use requests::EncoderRequests;
 
 use pixelforge::pyrowave::PyroWaveChroma;
 use pixelforge::{
@@ -125,15 +127,6 @@ fn is_hdr(encoder: &StreamEncoder) -> bool {
 /// writes HDR10. A PyroWave frame header has no place for it.
 fn injects_hdr(encoder: &StreamEncoder) -> bool {
 	matches!(encoder, StreamEncoder::Video(_)) && is_hdr(encoder)
-}
-
-/// Whether an invalidation request for the lost display orders `first..=last`
-/// repeats the last one answered, `answered = (its first lost display order,
-/// the display order of the frame answering it)`. The client reports every frame
-/// it drops until that answer reaches it; a request that reaches the answering
-/// frame means the answer was lost too.
-fn covered_by(answered: Option<(u64, u64)>, first: u64, last: u64) -> bool {
-	answered.is_some_and(|(answered_first, answer)| first >= answered_first && last < answer)
 }
 
 pub(crate) struct VideoPipeline {}
@@ -882,14 +875,14 @@ impl VideoPipelineInner {
 		mut encoder: StreamEncoder,
 		packet_tx: mpsc::Sender<PacketBatch>,
 		idr_tx: broadcast::Sender<()>,
-		mut idr_frame_request_rx: broadcast::Receiver<()>,
-		mut invalidate_request_rx: broadcast::Receiver<(u32, u32)>,
-		mut reset_request_rx: broadcast::Receiver<u32>,
+		idr_frame_request_rx: broadcast::Receiver<()>,
+		invalidate_request_rx: broadcast::Receiver<(u32, u32)>,
+		reset_request_rx: broadcast::Receiver<u32>,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 		hdr_metadata_tx: watch::Sender<HdrModeState>,
 		stats_tx: StatsSender,
 		sink: watch::Receiver<VideoSink>,
-		mut bitrate: watch::Receiver<usize>,
+		bitrate: watch::Receiver<usize>,
 	) -> Result<(), String> {
 		let ctx = &self.context;
 
@@ -954,25 +947,13 @@ impl VideoPipelineInner {
 		// Whether at least one frame has been encoded (for IDR re-encode).
 		let mut has_encoded = false;
 
-		// Reference frame invalidation maps the client's frame indices (what the
-		// packet consumer stamps into outgoing packets) to pixelforge's display
-		// order (`pts`). The consumer numbers successfully-sent frames from 1
-		// within an epoch, and pixelforge's display order increments once per
-		// submitted frame, so within an epoch:
-		//     display_order = frame_number_base + (client_frame_index - 1).
-		// `submitted_count` is the display order the next submitted frame will
-		// carry; `frame_number_base` is the display order of the first frame of
-		// the current epoch and advances on reset (which restarts the consumer's
-		// numbering). A rare readback drop can skew this by a frame, which at
-		// worst over-invalidates into a (safe) IDR, or makes `covered_by` skip a new
-		// loss until the client's reports pass the last answer (a short delay).
-		let mut submitted_count: u64 = 0;
-		let mut frame_number_base: u64 = 0;
-		// The last invalidation answered, for `covered_by`.
-		let mut last_invalidation: Option<(u64, u64)> = None;
-		// An invalidation recovered and its recovery frame isn't submitted yet: the client
-		// drops every frame until it arrives, so a static screen re-encodes the last frame.
-		let mut pending_recovery = false;
+		let mut requests = EncoderRequests::new(
+			idr_frame_request_rx,
+			invalidate_request_rx,
+			reset_request_rx,
+			bitrate,
+			self.config.rate_control,
+		);
 
 		// Track the last HDR mode state sent to the control stream.
 		let mut last_hdr_state = HdrModeState {
@@ -981,109 +962,20 @@ impl VideoPipelineInner {
 		};
 
 		while !stop_session_manager.is_shutdown_triggered() {
-			let mut pending_idr = false;
-
-			// Drain any pending stream-reset requests (client reconnect/resume).
-			//
-			// Moonlight starts every (re)connected session with its frame counter at 1
-			// and waits for an IDR. Because we keep the pipeline running across a resume,
-			// `frame_number` keeps climbing, so a reconnecting client would see the first
-			// frame's index as a huge jump from its expected 1 — counted as ~100% frame
-			// loss within its sampling window, which immediately trips CONN_STATUS_POOR
-			// ("Your network connection isn't performing well"). Reset the frame and RTP
-			// sequence counters and force an IDR so the resumed client sees a clean stream
-			// starting from frame 1.
-			let mut pending_reset = None;
-			loop {
-				match reset_request_rx.try_recv() {
-					Ok(epoch) => pending_reset = Some(epoch),
-					// The newest epoch is still queued; the next try_recv returns it.
-					Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-					Err(broadcast::error::TryRecvError::Closed | broadcast::error::TryRecvError::Empty) => break,
-				}
-			}
-			if let Some(epoch) = pending_reset {
-				tracing::info!("Resetting video frame counter for resumed client and forcing IDR.");
+			// Try to receive a frame from compositor (with timeout).
+			let (received, reset_epoch) = requests.apply_after(&mut encoder, || frames.recv_timeout(frame_interval));
+			if let Some(epoch) = reset_epoch {
 				// Counters live on the consumer task; reset them in order.
 				let _ = frame_ctx_tx.blocking_send(ConsumerMessage::ResetCounters(epoch));
-				// The next submitted frame becomes the consumer's frame 1 of the
-				// new epoch; anchor the invalidation index mapping to it.
-				frame_number_base = submitted_count;
-				last_invalidation = None;
-				pending_recovery = false;
-				encoder.request_idr();
-				pending_idr = true;
 			}
 
-			// Drain any pending IDR requests.
-			loop {
-				match idr_frame_request_rx.try_recv() {
-					Ok(()) => {
-						tracing::debug!("IDR frame requested");
-						encoder.request_idr();
-						pending_idr = true;
-					},
-					Err(broadcast::error::TryRecvError::Lagged(n)) => {
-						tracing::debug!("IDR frame channel lagged by {n} messages.");
-						encoder.request_idr();
-						pending_idr = true;
-					},
-					Err(broadcast::error::TryRecvError::Closed | broadcast::error::TryRecvError::Empty) => break,
-				}
-			}
-
-			// Drain any pending reference-frame-invalidation requests. Each takes
-			// effect on the next submitted frame, which then predicts from a
-			// surviving reference instead of forcing an IDR (the encoder still
-			// falls back to an IDR when no reference survives).
-			loop {
-				match invalidate_request_rx.try_recv() {
-					Ok((first, last)) => {
-						let first_display_order = frame_number_base + (first.max(1) as u64 - 1);
-						let last_display_order = frame_number_base + (last.max(1) as u64 - 1);
-						if covered_by(last_invalidation, first_display_order, last_display_order) {
-							tracing::trace!(
-								"Skipping reference frame invalidation from client frame {first}, already answered"
-							);
-							continue;
-						}
-						tracing::debug!(
-							"Reference frame invalidation requested from client frame {first} (display order {first_display_order})"
-						);
-						// The encoder falls back to an IDR when no reference from before the loss is left.
-						if encoder.invalidate_reference_frames(first_display_order) {
-							pending_recovery = true;
-						} else {
-							pending_idr = true;
-						}
-						last_invalidation = Some((first_display_order, submitted_count));
-					},
-					Err(broadcast::error::TryRecvError::Lagged(n)) => {
-						// Missed some loss reports; force an IDR to be safe.
-						tracing::debug!("Invalidation channel lagged by {n} messages; forcing IDR.");
-						encoder.request_idr();
-						pending_idr = true;
-					},
-					Err(broadcast::error::TryRecvError::Closed | broadcast::error::TryRecvError::Empty) => break,
-				}
-			}
-
-			if bitrate.has_changed().unwrap_or(false) {
-				let bitrate = *bitrate.borrow_and_update();
-				match encoder.set_rate_control(rate_control(self.config.rate_control, bitrate)) {
-					Ok(()) => tracing::info!("Encoding video at {} kb/s from now on.", bitrate / 1_000),
-					Err(e) => tracing::warn!("Failed to change the video bitrate to {} kb/s: {e}", bitrate / 1_000),
-				}
-			}
-
-			// Try to receive a frame from compositor (with timeout).
-			let received_frame = match frames.recv_timeout(frame_interval) {
+			let received_frame = match received {
 				Ok(frame) => Some(frame),
 				Err(ferriscope::RecvTimeoutError::Timeout) => {
 					// No frame received within timeout.
 					// If the client waits for an IDR or a recovery frame, re-encode the
 					// last frame, which the encoder still holds in its input image.
-					if (pending_idr || pending_recovery) && has_encoded {
+					if requests.answer_due() && has_encoded {
 						tracing::debug!("Re-encoding last frame for IDR or recovery (no re-import)");
 						// Use current time as created_at for the re-encoded IDR (no actual frame).
 						let now = std::time::Instant::now();
@@ -1106,8 +998,7 @@ impl VideoPipelineInner {
 								// Count this frame in flight; released when the network sender takes
 								// it or the consumer drops it.
 								in_flight.fetch_add(1, Ordering::Relaxed);
-								submitted_count += 1;
-								pending_recovery = false;
+								requests.submitted();
 								let _ = frame_ctx_tx.blocking_send(ConsumerMessage::Frame(frame_context, future));
 							},
 							Err(PixelForgeError::DeviceLost) => {
@@ -1115,15 +1006,11 @@ impl VideoPipelineInner {
 							},
 							Err(e) => {
 								tracing::warn!("Failed to re-encode frame for IDR or recovery: {e}");
-								// Don't retry every interval: make the next captured frame an IDR.
-								if pending_recovery {
-									pending_recovery = false;
-									encoder.request_idr();
-								}
+								requests.repeat_failed(&mut encoder);
 							},
 						}
 					}
-					if !pending_idr && last_frame_time.elapsed() > std::time::Duration::from_secs(5) {
+					if last_frame_time.elapsed() > std::time::Duration::from_secs(5) {
 						tracing::warn!("No frames received for 5 seconds");
 						last_frame_time = std::time::Instant::now();
 					}
@@ -1327,8 +1214,7 @@ impl VideoPipelineInner {
 						// Count this frame in flight; released when the network sender takes
 						// it or the consumer drops it.
 						in_flight.fetch_add(1, Ordering::Relaxed);
-						submitted_count += 1;
-						pending_recovery = false;
+						requests.submitted();
 						let consumer_gone = frame_ctx_tx
 							.blocking_send(ConsumerMessage::Frame(frame_context, future))
 							.is_err();
@@ -1354,10 +1240,7 @@ impl VideoPipelineInner {
 					Err(e) => tracing::warn!("Failed to encode frame: {e}"),
 				}
 
-				if !pending_idr {
-					last_frame_time = std::time::Instant::now();
-				}
-
+				last_frame_time = std::time::Instant::now();
 				has_encoded = true;
 			}
 		}
@@ -1380,7 +1263,6 @@ impl VideoPipelineInner {
 
 #[cfg(test)]
 mod tests {
-	use super::covered_by;
 	use super::drm_fourcc_to_input;
 	use super::virtual_buffer_size_ms;
 	use ash::vk;
@@ -1395,19 +1277,6 @@ mod tests {
 	const XBGR2101010: u32 = 0x30334258; // "XB30"
 	const ABGR16161616F: u32 = 0x48344241; // "AB4H"
 	const XBGR16161616F: u32 = 0x48344258; // "XB4H"
-
-	#[test]
-	fn covered_by_skips_only_repeats_of_the_answered_loss() {
-		// The loss from display order 10 was answered by the frame at 20.
-		let answered = Some((10, 20));
-		assert!(covered_by(answered, 10, 10));
-		assert!(covered_by(answered, 12, 19));
-		// The answer itself was lost.
-		assert!(!covered_by(answered, 12, 20));
-		// Loss from before the answered one.
-		assert!(!covered_by(answered, 8, 9));
-		assert!(!covered_by(None, 1, 2));
-	}
 
 	#[test]
 	fn virtual_buffer_holds_at_least_a_frame() {
