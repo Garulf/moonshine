@@ -611,6 +611,17 @@ fn rate_control(mode: RateControlMode, bitrate: usize) -> RateControl {
 	}
 }
 
+/// The encoder's virtual buffer size: a frame's share of the bitrate, in the whole milliseconds that
+/// Vulkan takes.
+///
+/// Drivers cap a frame at this much of the bitrate (RADV: `ms / 1000 * bitrate`), but aim for exactly
+/// `bitrate / fps`. Rounded down, no frame could get its share, and the stream would stay below its
+/// bitrate. Rounded up, a frame can be up to a millisecond's worth larger, but only by what the frames
+/// before it left unused.
+fn virtual_buffer_size_ms(fps: u32) -> u32 {
+	1000_u32.div_ceil(fps)
+}
+
 impl VideoPipeline {
 	#[allow(clippy::too_many_arguments)]
 	pub fn new(
@@ -805,7 +816,7 @@ impl VideoPipelineInner {
 		.with_bit_depth(bit_depth)
 		.with_source(Source::Rgb(RgbSource::new(RgbFormat::BGRx, source)))
 		.with_color(color)
-		// The 1-frame VBV below caps every frame either way.
+		// The VBV below caps every frame either way.
 		.with_rate_control(rate_control(self.config.rate_control, ctx.bitrate))
 		.with_frame_rate(ctx.fps, 1)
 		.with_gop_size(0) // Infinite GOP, we'll request IDR frames manually
@@ -814,7 +825,7 @@ impl VideoPipelineInner {
 		// longer with two than with one); invalidation recovers from the whole
 		// window either way.
 		.with_active_reference_frames(1)
-		.with_virtual_buffer_size_ms(1000 / ctx.fps)
+		.with_virtual_buffer_size_ms(virtual_buffer_size_ms(ctx.fps))
 		.with_initial_virtual_buffer_size_ms(0);
 
 		// The healthcheck doesn't advertise formats the GPU can't encode, so only a client
@@ -1370,6 +1381,7 @@ impl VideoPipelineInner {
 mod tests {
 	use super::covered_by;
 	use super::drm_fourcc_to_input;
+	use super::virtual_buffer_size_ms;
 	use ash::vk;
 	use pixelforge::RgbFormat;
 
@@ -1394,6 +1406,17 @@ mod tests {
 		// Loss from before the answered one.
 		assert!(!covered_by(answered, 8, 9));
 		assert!(!covered_by(None, 1, 2));
+	}
+
+	#[test]
+	fn virtual_buffer_holds_at_least_a_frame() {
+		for fps in 10..=240 {
+			let size = virtual_buffer_size_ms(fps);
+			assert!(size * fps >= 1000, "{size} ms is less than a frame at {fps} fps");
+			assert!((size - 1) * fps < 1000, "{size} ms is more than needed at {fps} fps");
+		}
+		assert_eq!(virtual_buffer_size_ms(60), 17);
+		assert_eq!(virtual_buffer_size_ms(144), 7);
 	}
 
 	#[test]

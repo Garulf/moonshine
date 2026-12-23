@@ -120,7 +120,8 @@ pub struct VideoStreamConfig {
 }
 
 /// How the encoder holds the stream to its bitrate. Either way, no frame goes
-/// over the per-frame budget (bitrate / frame rate).
+/// over the per-frame budget (bitrate / frame rate, rounded up to a whole
+/// millisecond of the bitrate).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RateControlMode {
