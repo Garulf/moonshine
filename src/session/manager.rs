@@ -9,8 +9,10 @@ use tokio::time::Instant;
 
 use crate::ShutdownReason;
 use crate::gpu::GpuContext;
+use crate::session::APP_LAUNCH_TIMEOUT_SECS;
 use crate::session::InitializedSession;
 use crate::session::LaunchedSession;
+use crate::session::LaunchingSession;
 use crate::session::ResumeAnnounceError;
 use crate::session::SessionContext;
 use crate::session::SessionKeyData;
@@ -39,7 +41,7 @@ type Launch = Pin<Box<dyn Future<Output = Result<LaunchedSession, ()>> + Send>>;
 /// Where a session is in its lifecycle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionPhase {
-	/// Created; the compositor and application are not started yet.
+	/// Created; the compositor and application are not started yet, or are starting.
 	Initialized,
 	/// The compositor and application run; the client has not started the streams yet.
 	Launched,
@@ -129,9 +131,13 @@ impl Supervisor {
 
 	/// Wait until the session has stopped completely.
 	fn wait_stopped(&self) -> impl Future<Output = ()> + use<> {
-		let mut stopped = self.stopped.clone();
-		async move { while stopped.changed().await.is_ok() {} }
+		wait_closed(&self.stopped)
 	}
+}
+
+fn wait_closed(channel: &watch::Receiver<()>) -> impl Future<Output = ()> + use<> {
+	let mut channel = channel.clone();
+	async move { while channel.changed().await.is_ok() {} }
 }
 
 struct SessionManagerInner {
@@ -188,8 +194,8 @@ struct SessionManagerInner {
 	/// Stops the current session, or still stops the last one: that can take seconds.
 	supervisor: Option<Supervisor>,
 
-	/// When the session stops unless a client has started its streams by then. Only a launched
-	/// session has one: the control stream watches over an active session.
+	/// When the session stops unless its client has taken the next step by then. A session that
+	/// launches has none, nor has an active one: the control stream watches over that.
 	play_deadline: watch::Sender<Option<Instant>>,
 
 	/// Starts the video pipeline (used by bench / external callers).
@@ -234,8 +240,8 @@ impl SessionManagerInner {
 		self.session.take()
 	}
 
-	/// Give a client the stream timeout, from now, to start the streams.
-	fn wait_for_play(&mut self) {
+	/// Give the client the stream timeout, from now, for its next step.
+	fn wait_for_client(&mut self) {
 		let deadline = Instant::now().checked_add(Duration::from_secs(self.stream_timeout));
 		self.play_deadline.send_replace(deadline);
 	}
@@ -368,8 +374,8 @@ impl SessionManager {
 				guard.audio_stream_context = Some(audio_stream_context);
 				Ok(())
 			},
-			Some(SessionState::Initialized(_)) => {
-				tracing::warn!("SetStreamContext rejected: session not yet launched (Initialized state)");
+			Some(SessionState::Initialized(_) | SessionState::Launching(_)) => {
+				tracing::warn!("SetStreamContext rejected: session not yet launched");
 				Err(())
 			},
 			Some(SessionState::Active(active)) => {
@@ -409,7 +415,7 @@ impl SessionManager {
 		let guard = self.inner.lock().await;
 		let session = guard.session.as_ref()?;
 		let phase = match session {
-			SessionState::Initialized(_) => SessionPhase::Initialized,
+			SessionState::Initialized(_) | SessionState::Launching(_) => SessionPhase::Initialized,
 			SessionState::Launched(_) => SessionPhase::Launched,
 			SessionState::Active(_) => SessionPhase::Active,
 		};
@@ -514,6 +520,7 @@ impl SessionManager {
 		guard.stop = stop;
 		guard.session = Some(SessionState::Initialized(session));
 		guard.session_started = Some(SystemTime::now());
+		guard.wait_for_client();
 
 		spawn_session_supervisor(&self.inner, &mut guard);
 		tracing::info!("Session initialized successfully, waiting to be launched.");
@@ -524,43 +531,77 @@ impl SessionManager {
 	}
 
 	/// Launch the session by starting the compositor and application, but don't start streams until RTSP ANNOUNCE is received.
+	///
+	/// When this returns an error, the session has stopped completely.
 	pub async fn launch_session(&self) -> Result<(), ()> {
-		let (launch, stop) = {
-			let mut guard = self.inner.lock().await;
-			match guard.session.take() {
-				Some(SessionState::Initialized(session)) => ((guard.launch)(session), guard.stop.clone()),
-				Some(SessionState::Launched(launched)) => {
-					guard.session = Some(SessionState::Launched(launched));
-					tracing::warn!("LaunchSession rejected: session already launched");
-					return Err(());
-				},
-				Some(SessionState::Active(active)) => {
-					guard.session = Some(SessionState::Active(active));
-					tracing::warn!("LaunchSession rejected: session already active");
-					return Err(());
-				},
-				None => {
-					tracing::warn!("LaunchSession rejected: no active session");
-					return Err(());
-				},
-			}
+		let mut guard = self.inner.lock().await;
+		let session = match guard.session.take() {
+			Some(SessionState::Initialized(session)) => session,
+			other => {
+				tracing::warn!("LaunchSession rejected: no session that waits to be launched");
+				guard.session = other;
+				return Err(());
+			},
+		};
+		let (ended_tx, ended) = watch::channel(());
+		guard.session = Some(SessionState::Launching(LaunchingSession {
+			context: session.context().clone(),
+			ended,
+		}));
+		guard.play_deadline.send_replace(None);
+		let launch = (guard.launch)(session);
+		let stop = guard.stop.clone();
+		let stopped = guard.supervisor.as_ref().map(Supervisor::wait_stopped);
+		drop(guard);
+
+		// In a task of its own, so that it also ends properly when the client that waits for it
+		// goes away.
+		let manager = self.clone();
+		let launching = tokio::spawn({
+			let stop = stop.clone();
+			async move { manager.run_launch(launch, stop, ended_tx).await }
+		});
+		if let Ok(Ok(())) = launching.await {
+			return Ok(());
+		}
+		let _ = stop.trigger_shutdown(SessionShutdownReason::StartFailed);
+		if let Some(stopped) = stopped {
+			stopped.await;
+		}
+		Err(())
+	}
+
+	/// Run a launch until it ends, takes too long, or the session has to stop.
+	async fn run_launch(
+		&self,
+		mut launch: Launch,
+		stop: ShutdownManager<SessionShutdownReason>,
+		_ended: watch::Sender<()>,
+	) -> Result<(), ()> {
+		tracing::info!("Launching session (starting compositor and app).");
+		let launched = tokio::select! {
+			launched = &mut launch => launched,
+			_ = stop.wait_shutdown_triggered() => Err(()),
+			() = tokio::time::sleep(Duration::from_secs(APP_LAUNCH_TIMEOUT_SECS)) => {
+				tracing::error!("The application did not launch in {APP_LAUNCH_TIMEOUT_SECS} seconds.");
+				Err(())
+			},
 		};
 
-		tracing::info!("Launching session (starting compositor and app).");
-		let launched = launch.await;
 		let mut guard = self.inner.lock().await;
+		let wanted = matches!(guard.session, Some(SessionState::Launching(_))) && !stop.is_shutdown_triggered();
 		match launched {
-			Ok(launched) if !stop.is_shutdown_triggered() => {
+			Ok(launched) if wanted => {
 				guard.session = Some(SessionState::Launched(launched));
-				guard.wait_for_play();
+				guard.wait_for_client();
 				tracing::info!("Session launched successfully, waiting for RTSP ANNOUNCE.");
 				Ok(())
 			},
 			launched => {
 				drop(guard);
-				drop_in_background(launched).await;
+				tracing::warn!("The session did not launch.");
+				drop_in_background((launch, launched)).await;
 				let _ = stop.trigger_shutdown(SessionShutdownReason::StartFailed);
-				tracing::warn!("Failed to launch session, waiting for new session.");
 				Err(())
 			},
 		}
@@ -578,8 +619,8 @@ impl SessionManager {
 		}
 		let launched = match guard.session.take() {
 			Some(SessionState::Launched(launched)) => launched,
-			Some(SessionState::Initialized(session)) => {
-				guard.session = Some(SessionState::Initialized(session));
+			Some(session @ (SessionState::Initialized(_) | SessionState::Launching(_))) => {
+				guard.session = Some(session);
 				guard.session_started = Some(SystemTime::now());
 				tracing::warn!("StartSession rejected: session not yet launched");
 				return Err(());
@@ -728,13 +769,7 @@ impl SessionManager {
 		.await
 		.map_err(|()| failed.clone())?;
 
-		let launched = tokio::time::timeout(
-			std::time::Duration::from_secs(crate::session::APP_LAUNCH_HTTP_TIMEOUT_SECS),
-			self.launch_session(),
-		)
-		.await;
-		if !matches!(launched, Ok(Ok(()))) {
-			let _ = self.stop_session().await;
+		if self.launch_session().await.is_err() {
 			return Err("The application failed to start. The log of Moonshine says why.".to_string());
 		}
 
@@ -785,10 +820,26 @@ impl SessionManager {
 		Ok(())
 	}
 
+	/// Lock the manager, once a launch in progress has ended.
+	async fn lock_when_launched(&self) -> MutexGuard<'_, SessionManagerInner> {
+		loop {
+			let guard = self.inner.lock().await;
+			match &guard.session {
+				Some(SessionState::Launching(launching)) if !guard.stop.is_shutdown_triggered() => {
+					let ended = wait_closed(&launching.ended);
+					drop(guard);
+					ended.await;
+				},
+				_ => return guard,
+			}
+		}
+	}
+
 	/// Store keys from `/resume` until RTSP PLAY activates them.
 	/// The running client keeps its keys until then because ANNOUNCE can reject the new client.
+	/// Waits for a launch in progress.
 	pub(crate) async fn stage_resume_keys(&self, keys: SessionKeyData) -> Result<(), ()> {
-		let mut guard = self.inner.lock().await;
+		let mut guard = self.lock_when_launched().await;
 		let inner = &mut *guard;
 
 		if inner.stop.is_shutdown_triggered() {
@@ -807,7 +858,7 @@ impl SessionManager {
 				// The client that launched the session went away before it started the streams, so
 				// no stream uses the keys yet.
 				keys_tx.send_replace(keys);
-				inner.wait_for_play();
+				inner.wait_for_client();
 			},
 			_ => {
 				tracing::warn!("The session is not launched yet; rejecting resume.");
@@ -878,9 +929,18 @@ async fn supervise_session(
 	// First drop the session, so that the application exits as soon as possible: when the user
 	// stops the session, before the compositor and the streams do.
 	let session = inner.lock().await.take_session();
+	let launch_ended = match &session {
+		Some(SessionState::Launching(launching)) => Some(wait_closed(&launching.ended)),
+		_ => None,
+	};
 	drop_in_background(session).await;
 	if requested {
 		let _ = stop.trigger_shutdown(SessionShutdownReason::UserStopped);
+	}
+	// The launch drops its application only now, which takes time that the timeout below does not
+	// allow for.
+	if let Some(launch_ended) = launch_ended {
+		launch_ended.await;
 	}
 
 	let timeout = Duration::from_secs(SESSION_SHUTDOWN_TIMEOUT_SECS);

@@ -31,7 +31,7 @@ use crate::{
 	ShutdownReason,
 	app_scanner::ApplicationManager,
 	clients::ClientManager,
-	session::{APP_LAUNCH_HTTP_TIMEOUT_SECS, SessionContext, SessionKeyData, SessionKeys, manager::SessionManager},
+	session::{SessionContext, SessionKeyData, SessionKeys, manager::SessionManager},
 	tls::TlsAcceptor,
 };
 
@@ -869,29 +869,11 @@ impl Webserver {
 		}
 		self.session_manager.set_session_client(peer_cert_fingerprint).await;
 
-		match tokio::time::timeout(
-			std::time::Duration::from_secs(APP_LAUNCH_HTTP_TIMEOUT_SECS),
-			self.session_manager.launch_session(),
-		)
-		.await
-		{
-			Ok(Ok(())) => {},
-			Ok(Err(())) => {
-				let _ = self.session_manager.stop_session().await;
-				return xml_error(
-					503,
-					"Application failed to start (check Moonshine logs for more information).",
-				);
-			},
-			Err(_) => {
-				tracing::error!("Timed out waiting for application launch result.");
-				// Clean up the partially-initialized session to allow retries.
-				let _ = self.session_manager.stop_session().await;
-				return xml_error(
-					503,
-					"Application failed to start (check Moonshine logs for more information).",
-				);
-			},
+		if self.session_manager.launch_session().await.is_err() {
+			return xml_error(
+				503,
+				"Application failed to start (check Moonshine logs for more information).",
+			);
 		}
 
 		let mut response = "<root status_code=\"200\">".to_string();

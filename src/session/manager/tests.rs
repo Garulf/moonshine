@@ -372,3 +372,118 @@ async fn a_client_that_gives_up_on_a_stop_does_not_undo_it() {
 	launch(&manager, 2).await;
 	manager.stop_session().await.unwrap();
 }
+
+/// A manager whose first launch ends when the test says so, and what that launch still holds.
+fn manager_of_slow_launch() -> (SessionManager, TempDir, Arc<Notify>, std::sync::Weak<()>) {
+	let finish = Arc::new(Notify::new());
+	let application = Arc::new(());
+	let held = Arc::downgrade(&application);
+	let first = std::sync::Mutex::new(Some((finish.clone(), application)));
+	let (manager, folder) = manager(move |session| {
+		let Some((finish, application)) = first.lock().unwrap().take() else {
+			return launches_at_once(session);
+		};
+		Box::pin(async move {
+			finish.notified().await;
+			Ok(session.launch_for_tests(Application::for_tests(application)))
+		})
+	});
+	(manager, folder, finish, held)
+}
+
+/// Start the launch of a game, and return once it is under way.
+async fn spawn_launch(manager: &SessionManager, id: i32) -> tokio::task::JoinHandle<Result<(), ()>> {
+	manager.initialize_session(game(id)).await.unwrap();
+	let launch = tokio::spawn({
+		let manager = manager.clone();
+		async move { manager.launch_session().await }
+	});
+	while !matches!(manager.inner.lock().await.session, Some(SessionState::Launching(_))) {
+		tokio::task::yield_now().await;
+	}
+	launch
+}
+
+#[tokio::test]
+async fn a_game_that_launches_is_the_current_game() {
+	let (manager, _folder, finish, _) = manager_of_slow_launch();
+	let launch = spawn_launch(&manager, 7).await;
+
+	let context = manager.get_session_context().await.unwrap().unwrap();
+	assert_eq!(context.application_id, 7);
+	assert_eq!(phase(&manager).await, Some(SessionPhase::Initialized));
+	assert_eq!(announce(&manager, VideoFormat::H264).await, Err(()));
+	assert_eq!(manager.initialize_session(game(8)).await, Err(()));
+
+	finish.notify_one();
+	launch.await.unwrap().unwrap();
+	assert_eq!(phase(&manager).await, Some(SessionPhase::Launched));
+	manager.stop_session().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_stop_during_a_launch_stops_that_launch() {
+	let (manager, _folder, _finish, application) = manager_of_slow_launch();
+	let first = spawn_launch(&manager, 1).await;
+
+	at_once(manager.stop_session()).await.unwrap();
+	assert!(application.upgrade().is_none());
+	assert_eq!(phase(&manager).await, None);
+
+	// The launch that ended must not touch the next session.
+	launch(&manager, 2).await;
+	assert_eq!(first.await.unwrap(), Err(()));
+	assert_eq!(phase(&manager).await, Some(SessionPhase::Launched));
+	manager.stop_session().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_launch_goes_on_without_the_client_that_asked_for_it() {
+	let (manager, _folder, finish, _) = manager_of_slow_launch();
+	let launch = spawn_launch(&manager, 1).await;
+	launch.abort();
+	assert!(launch.await.unwrap_err().is_cancelled());
+
+	// The client comes back while the game still launches.
+	let resume = tokio::spawn({
+		let manager = manager.clone();
+		async move { manager.stage_resume_keys(keys(2)).await }
+	});
+	tokio::time::sleep(SOON).await;
+	assert!(!resume.is_finished());
+
+	finish.notify_one();
+	at_once(resume).await.unwrap().unwrap();
+	announce(&manager, VideoFormat::H264).await.unwrap();
+	manager.start_session().await.unwrap();
+	assert_eq!(stream_keys(&manager).await, 2);
+	manager.stop_session().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_launch_leaves_room_for_the_next_game() {
+	let failed = std::sync::atomic::AtomicBool::new(false);
+	let (manager, _folder) = manager(move |session| {
+		if failed.swap(true, std::sync::atomic::Ordering::Relaxed) {
+			return launches_at_once(session);
+		}
+		Box::pin(std::future::ready(Err(())))
+	});
+	manager.initialize_session(game(1)).await.unwrap();
+
+	assert_eq!(at_once(manager.launch_session()).await, Err(()));
+
+	assert_eq!(phase(&manager).await, None);
+	launch(&manager, 2).await;
+	manager.stop_session().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_session_that_is_never_launched_stops() {
+	let (manager, _folder) = manager(launches_at_once);
+	manager.initialize_session(game(1)).await.unwrap();
+
+	expect_play_soon(&manager).await;
+
+	wait_until_stopped(&manager).await;
+}

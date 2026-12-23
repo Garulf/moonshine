@@ -43,8 +43,8 @@ pub mod inhibit;
 pub mod manager;
 pub mod stream;
 
-/// Timeout in seconds for the HTTP launch endpoint to wait for the session to launch.
-pub(crate) const APP_LAUNCH_HTTP_TIMEOUT_SECS: u64 = 60;
+/// Timeout in seconds for a session to launch.
+pub(crate) const APP_LAUNCH_TIMEOUT_SECS: u64 = 60;
 
 /// Raw session encryption key data.
 #[derive(Clone, Debug)]
@@ -117,11 +117,14 @@ pub struct SessionContext {
 /// The state of the session. This enum enforces the session lifecycle:
 ///
 /// 1. `Initialized` — Session created; compositor and app not yet started.
-/// 2. `Launched` — Compositor and app are running; waiting for RTSP negotiation.
-/// 3. `Active` — Streams are active.
+/// 2. `Launching`: Compositor and app are starting.
+/// 3. `Launched` — Compositor and app are running; waiting for RTSP negotiation.
+/// 4. `Active` — Streams are active.
 enum SessionState {
 	/// Session initialized; compositor and app not yet started.
 	Initialized(InitializedSession),
+	/// Compositor and app starting, in the manager's launch task.
+	Launching(LaunchingSession),
 	/// Compositor and app launched; waiting for RTSP PLAY.
 	Launched(LaunchedSession),
 	/// Streams active.
@@ -132,6 +135,7 @@ impl SessionState {
 	fn context(&self) -> &SessionContext {
 		match self {
 			Self::Initialized(session) => session.context(),
+			Self::Launching(launching) => &launching.context,
 			Self::Launched(launched) => launched.context(),
 			Self::Active(active) => active.context(),
 		}
@@ -281,6 +285,13 @@ impl InitializedSession {
 			hdr_metadata_rx: self.hdr_metadata_rx,
 		}
 	}
+}
+
+/// Launching session state: the launch task has the session's components.
+pub(crate) struct LaunchingSession {
+	context: SessionContext,
+	/// Closes when the launch succeeded, or failed and left nothing behind.
+	ended: watch::Receiver<()>,
 }
 
 /// Launched session state — compositor and app running, waiting for RTSP negotiation.
