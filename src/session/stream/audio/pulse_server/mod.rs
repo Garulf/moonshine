@@ -30,6 +30,9 @@ const MAX_OUTGOING_BUFFER: usize = 64 * 1024 * 1024;
 /// For 5ms frames: 200 Hz; for 10ms frames: 100 Hz.
 pub(crate) const DEFAULT_CLOCK_RATE_HZ: u32 = 200;
 
+/// How long a stream waits for the rest of its prebuffer after the client's last write.
+const PREBUFFER_PATIENCE: time::Duration = time::Duration::from_millis(100);
+
 /// Clock ticks to run for one late wakeup, at most: what the encoder's queue holds. The rest of a
 /// longer gap stays silent, so that playback does not rush through it.
 const MAX_TICKS_PER_WAKEUP: u64 = 3;
@@ -56,7 +59,8 @@ pub(crate) struct AudioFrame {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StreamState {
-	Prebuffering(u64),
+	/// Playback starts once this many bytes are queued.
+	Prebuffering(usize),
 	Corked,
 	Playing,
 	Draining(u32),
@@ -69,16 +73,15 @@ struct PlaybackStream {
 	buffer: PlaybackBuffer,
 	volume: Vec<f32>,
 	muted: bool,
-	/// Bytes consumed by the audio clock since the last REQUEST was sent.
-	/// Grows on every successful drain. Zeroed atomically when a REQUEST is issued.
-	/// Mirrors `pa_memblockq::missing` (signed to allow temporary negative values
-	/// from flush/seek, though in practice it never goes negative here).
-	missing: i64,
+	/// Bytes that the client was told it may send and has not sent yet, counted as libpulse counts
+	/// them: negative when the client sent more than it was told. Only a write uses this credit up.
+	requested: i64,
 
-	/// Bytes we have sent a REQUEST for but have not yet received from the client.
-	/// Grows when a REQUEST is sent. Shrinks when the client writes data.
-	/// Mirrors `pa_memblockq::requested`.
-	requested: usize,
+	/// The client has to hear that it may write, even when it has all of its credit already.
+	wake_client: bool,
+
+	/// Clock ticks since the client last wrote, while prebuffering.
+	quiet_ticks: u32,
 	played_bytes: u64,
 	write_offset: u64,
 	read_offset: u64,
@@ -280,26 +283,56 @@ pub(crate) struct PulseServer {
 	epoch: time::Instant,
 }
 
-/// Mirrors `pa_memblockq_pop_missing`.
-///
-/// Transfers accumulated demand (`missing`) into in-flight credit (`requested`)
-/// and returns the number of bytes to include in the next REQUEST message.
-/// Returns 0 if there is nothing to request yet.
-///
-/// The `in_prebuf` flag bypasses the `min_req` gate — when re-filling after
-/// an underrun the server should not wait for a full `min_req` chunk to
-/// accumulate before asking; any positive demand should be requested immediately.
-fn pop_missing(missing: &mut i64, requested: &mut usize, min_req: usize, in_prebuf: bool) -> usize {
-	if *missing <= 0 {
-		return 0;
+impl PlaybackStream {
+	/// Bytes missing from the target, beyond what is queued and what the client may still send.
+	/// Mirrors `pa_memblockq::missing`.
+	fn missing(&self) -> i64 {
+		self.buffer_attr.target_length as i64 - self.buffer.len_bytes() as i64 - self.requested
 	}
-	if (*missing as usize) < min_req && !in_prebuf {
-		return 0;
+
+	/// Take the length of the REQUEST to send now, if one is due. Mirrors
+	/// `pa_memblockq_pop_missing`, which asks for any missing byte while prebuffering.
+	///
+	/// An empty REQUEST grants nothing, but libpulse then calls the client's write callback with
+	/// the credit that is left, which wakes a client that writes only when it is asked to.
+	fn take_request(&mut self) -> Option<u32> {
+		let missing = self.missing().max(0);
+		let minimum = match self.state {
+			StreamState::Prebuffering(_) => 1,
+			_ => self.buffer_attr.minimum_request_length.max(1) as i64,
+		};
+		let wake_client = std::mem::take(&mut self.wake_client);
+		if missing >= minimum {
+			self.requested += missing;
+			Some(missing as u32)
+		} else {
+			wake_client.then_some(0)
+		}
 	}
-	let l = *missing as usize;
-	*requested += l;
-	*missing = 0;
-	l
+
+	/// Pause playback until `level` bytes are queued.
+	fn prebuffer(&mut self, level: usize) {
+		self.state = StreamState::Prebuffering(level);
+		self.quiet_ticks = 0;
+		self.wake_client = true;
+	}
+
+	/// Count a tick without playback. A client can stop writing short of the prebuffer, because its
+	/// next block does not fit or because it waits to be asked. Returns whether to play what there
+	/// is; less than a tick is not worth it, so then the client is asked for more.
+	fn gave_up_prebuffering(&mut self, patience_ticks: u32, tick_frames: usize) -> bool {
+		self.quiet_ticks += 1;
+		if self.quiet_ticks < patience_ticks {
+			return false;
+		}
+		self.quiet_ticks = 0;
+		if self.buffer.is_empty() {
+			return false;
+		}
+		let playable = self.buffer.has_tick(tick_frames);
+		self.wake_client = !playable;
+		playable
+	}
 }
 
 impl PulseServer {
@@ -719,6 +752,7 @@ impl PulseServer {
 		let capture_ts = self.epoch.elapsed().as_millis() as u64;
 		let num_frames = self.server_state.sink_spec.sample_rate / self.server_state.clock_rate_hz;
 		let encode_len = num_frames * self.server_state.sink_spec.channels as u32;
+		let patience_ticks = PREBUFFER_PATIENCE.as_millis() as u32 * self.server_state.clock_rate_hz / 1000;
 
 		let mut frame = match self.frame_recycle_rx.try_recv() {
 			Ok(mut frame) => {
@@ -745,6 +779,12 @@ impl PulseServer {
 
 		for client in self.clients.values_mut() {
 			for (id, stream) in client.playback_streams.iter_mut() {
+				if matches!(stream.state, StreamState::Prebuffering(_))
+					&& stream.gave_up_prebuffering(patience_ticks, num_frames as usize)
+				{
+					commands::start_playback(&mut client.outgoing, client.protocol_version, *id, stream)?;
+				}
+
 				// ── Drain phase ─────────────────────────────────────────────────────
 				// Only Playing and Draining streams consume audio data each tick.
 				// Prebuffering and Corked streams do not drain.
@@ -780,21 +820,13 @@ impl PulseServer {
 						)?;
 
 						if stream.buffer_attr.pre_buffering > 0 && matches!(stream.state, StreamState::Playing) {
-							stream.state = StreamState::Prebuffering(stream.buffer_attr.pre_buffering as u64);
-							// Seed missing = pre_buffering so pop_missing fires immediately
-							// in the REQUEST phase below (same tick, no one-tick delay).
-							// Reset requested — any stale in-flight credit is discarded.
-							stream.missing = stream.buffer_attr.pre_buffering as i64;
-							stream.requested = 0;
+							stream.prebuffer(stream.buffer_attr.pre_buffering as usize);
 						}
 						// Fall through to REQUEST phase — do NOT continue.
 					} else {
-						// Successful drain: accumulate demand.
-						// Mirrors pa_memblockq::read_index_changed → missing += delta.
 						let read_len = buffer_len - stream.buffer.len_bytes();
 						stream.read_offset += read_len as u64;
 						stream.played_bytes += read_len as u64;
-						stream.missing += read_len as i64;
 					}
 
 					// The stream stays open: the client deletes it, or plays on.
@@ -802,7 +834,7 @@ impl PulseServer {
 						&& stream.buffer.is_empty()
 					{
 						pulse::write_ack_message(&mut ClientWriter(&mut client.outgoing), drain_seq)?;
-						stream.state = StreamState::Prebuffering(stream.buffer_attr.pre_buffering as u64);
+						stream.prebuffer(stream.buffer_attr.pre_buffering as usize);
 					}
 				}
 
@@ -812,21 +844,9 @@ impl PulseServer {
 				if matches!(
 					stream.state,
 					StreamState::Playing | StreamState::Corked | StreamState::Prebuffering(_)
-				) {
-					let min_req = stream.buffer_attr.minimum_request_length as usize;
-					let in_prebuf = matches!(stream.state, StreamState::Prebuffering(_));
-					let req = pop_missing(&mut stream.missing, &mut stream.requested, min_req, in_prebuf);
-					if req > 0 {
-						pulse::write_command_message(
-							&mut ClientWriter(&mut client.outgoing),
-							u32::MAX,
-							&pulse::Command::Request(pulse::Request {
-								channel: *id,
-								length: req as u32,
-							}),
-							client.protocol_version,
-						)?;
-					}
+				) && let Some(length) = stream.take_request()
+				{
+					commands::send_request(&mut client.outgoing, client.protocol_version, *id, length)?;
 				}
 			}
 		}
@@ -917,6 +937,10 @@ mod tests {
 		peer: std::os::unix::net::UnixStream,
 		frames: crossbeam_channel::Receiver<AudioFrame>,
 		_recycled: crossbeam_channel::Sender<AudioFrame>,
+		/// What the client may write, as libpulse counts it (`requested_bytes`).
+		credit: i64,
+		/// The server sent a REQUEST since the client last wrote.
+		asked: bool,
 	}
 
 	const FRAME_SIZE: usize = 4;
@@ -941,6 +965,8 @@ mod tests {
 				peer,
 				frames,
 				_recycled,
+				credit: 0,
+				asked: false,
 			}
 		}
 
@@ -967,6 +993,11 @@ mod tests {
 				..Default::default()
 			};
 			self.command(1, pulse::Command::CreatePlaybackStream(params));
+			let mut peer = std::io::BufReader::new(&self.peer);
+			let (_, reply): (_, pulse::CreatePlaybackStreamReply) =
+				pulse::read_reply_message(&mut peer, pulse::MAX_VERSION).unwrap();
+			self.credit = reply.requested_bytes as i64;
+			self.asked = true;
 		}
 
 		fn write(&mut self, length: usize) {
@@ -978,6 +1009,8 @@ mod tests {
 				flags: Default::default(),
 			};
 			commands::handle_stream_write(client, desc, &vec![0x40; length]).unwrap();
+			self.credit -= length as i64;
+			self.asked = false;
 		}
 
 		fn stream(&self) -> &PlaybackStream {
@@ -1003,7 +1036,43 @@ mod tests {
 				messages.push(pulse::Command::read_tag_prefixed(&mut payload, pulse::MAX_VERSION).unwrap());
 				rest = after;
 			}
+			for (_, message) in &messages {
+				if let pulse::Command::Request(request) = message {
+					self.credit += request.length as i64;
+					self.asked = true;
+				}
+			}
+			self.assert_credit_fits();
 			messages
+		}
+
+		fn assert_credit_fits(&self) {
+			let stream = self.stream();
+			let (queued, target) = (
+				stream.buffer.len_bytes() as i64,
+				stream.buffer_attr.target_length as i64,
+			);
+			assert!(
+				queued + self.credit <= target,
+				"{queued} bytes are queued and {} more may come, but the target is {target}",
+				self.credit
+			);
+		}
+
+		/// Run clock ticks while the client writes what `client` returns for its credit and whether
+		/// it was asked. Returns how many ticks played something.
+		fn run(&mut self, ticks: usize, client: impl Fn(usize, bool) -> usize) -> usize {
+			let mut played = 0;
+			for _ in 0..ticks {
+				self.messages();
+				let length = client(self.credit.max(0) as usize, self.asked);
+				if length > 0 {
+					self.write(length);
+				}
+				played += self.tick() as usize;
+			}
+			self.messages();
+			played
 		}
 
 		fn acknowledged(&mut self, seq: u32) -> bool {
@@ -1018,6 +1087,95 @@ mod tests {
 			pre_buffering: u32::MAX,
 			minimum_request_length: u32::MAX,
 			fragment_size: u32::MAX,
+		}
+	}
+
+	/// Writes all that it may.
+	fn eager(credit: usize, _asked: bool) -> usize {
+		credit
+	}
+
+	/// Does not write, like a game that hangs.
+	fn stalled(_credit: usize, _asked: bool) -> usize {
+		0
+	}
+
+	#[test]
+	fn stalls_do_not_grow_the_delay() {
+		let mut test = TestServer::new();
+		test.create_stream(default_buffer_attr(), false);
+		assert_eq!(test.run(100, eager), 100);
+		let target = test.stream().buffer_attr.target_length as i64;
+		for _ in 0..3 {
+			assert!(test.run(100, stalled) < 20);
+			assert_eq!(test.run(100, eager), 100);
+			assert_eq!(test.stream().buffer.len_bytes() as i64 + test.credit, target);
+		}
+	}
+
+	#[test]
+	fn commands_do_not_grant_credit_twice() {
+		let cork = |cork| pulse::Command::CorkPlaybackStream(pulse::CorkStreamParams { channel: 0, cork });
+		let mut test = TestServer::new();
+		test.create_stream(default_buffer_attr(), true);
+		test.write(3 * TICK_BYTES);
+		test.command(2, cork(false));
+		assert_eq!(test.run(100, eager), 100);
+
+		test.run(3, stalled);
+		test.command(3, cork(true));
+		assert_eq!(test.run(10, stalled), 0);
+		test.command(4, cork(false));
+		assert_eq!(test.run(100, eager), 100);
+
+		for command in [
+			pulse::Command::PrebufPlaybackStream(0),
+			pulse::Command::FlushPlaybackStream(0),
+		] {
+			test.run(3, stalled);
+			test.command(5, command);
+			assert!(test.run(100, eager) > 90);
+		}
+	}
+
+	/// SDL writes whole blocks only, others write a part of their credit, and some write only when
+	/// they are asked to.
+	#[test]
+	fn playback_resumes_after_a_stall_whatever_the_client_writes() {
+		let block = |size: usize| move |credit: usize, _: bool| credit / size * size;
+		type Client = Box<dyn Fn(usize, bool) -> usize>;
+		let clients: [(&str, u32, Client); 5] = [
+			("blocks", 2048, Box::new(block(2048))),
+			("large blocks", 960, Box::new(block(8192))),
+			(
+				"all when asked",
+				u32::MAX,
+				Box::new(|credit, asked| if asked { credit } else { 0 }),
+			),
+			(
+				"a part when asked",
+				u32::MAX,
+				Box::new(|credit, asked| if asked { credit / 4 / FRAME_SIZE * FRAME_SIZE } else { 0 }),
+			),
+			(
+				"less than a tick when asked",
+				u32::MAX,
+				Box::new(|credit, asked| if asked { credit.min(100 * FRAME_SIZE) } else { 0 }),
+			),
+		];
+		for (name, minimum_request_length, client) in clients {
+			let mut test = TestServer::new();
+			let buffer_attr = pulse::stream::BufferAttr {
+				minimum_request_length,
+				..default_buffer_attr()
+			};
+			test.create_stream(buffer_attr, false);
+			test.run(100, eager);
+			for _ in 0..3 {
+				test.run(100, stalled);
+				assert!(test.run(200, &client) > 0, "{name}: playback did not resume");
+				assert!(test.run(200, &client) > 0, "{name}: playback stopped again");
+			}
 		}
 	}
 

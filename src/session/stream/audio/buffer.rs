@@ -173,13 +173,23 @@ impl PlaybackBuffer {
 		true
 	}
 
+	/// Whether the next tick of `num_frames` can play.
+	pub fn has_tick(&self, num_frames: usize) -> bool {
+		self.len_frames() >= self.num_frames_required(num_frames)
+	}
+
+	/// How many queued frames the next tick of `num_frames` uses.
+	fn num_frames_required(&self, num_frames: usize) -> usize {
+		match &self.convert {
+			RateConvert::Passthrough => num_frames,
+			RateConvert::Resample { resampler, .. } => resampler.input_frames_next(),
+		}
+	}
+
 	/// Fills up what is queued with silence, so that the next tick of `num_frames` plays the end of
 	/// a stream that is shorter than a tick.
 	pub fn pad_with_silence(&mut self, num_frames: usize) {
-		let num_frames_required = match &self.convert {
-			RateConvert::Passthrough => num_frames,
-			RateConvert::Resample { resampler, .. } => resampler.input_frames_next(),
-		};
+		let num_frames_required = self.num_frames_required(num_frames);
 		let silence = match self.stream_spec.format {
 			pulse::SampleFormat::U8 => 0x80,
 			_ => 0,
