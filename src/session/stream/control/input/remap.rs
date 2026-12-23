@@ -171,6 +171,13 @@ impl HoldToHome {
 		}
 	}
 
+	/// Forget all pressed buttons. Unlike a release, this does not turn a pending hold into a tap.
+	pub fn reset(&mut self) {
+		self.state = State::Inactive;
+		self.source_pressed = false;
+		self.last_passthrough = 0;
+	}
+
 	/// The next time at which `advance()` should be called, or `None` if
 	/// nothing is pending.
 	pub fn next_deadline(&self) -> Option<Instant> {
@@ -179,5 +186,31 @@ impl HoldToHome {
 			State::Tapping { release_at } => Some(release_at),
 			State::Inactive | State::HomeHeld => None,
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::session::stream::control::input::gamepad::HomeButtonConfig;
+
+	/// The client went away with Back and another button held.
+	#[test]
+	fn nothing_is_pressed_after_a_reset() {
+		const A_FLAG: u32 = 0x1000;
+		let mut remap = HoldToHome::new(&GamepadConfig {
+			home_button: HomeButtonConfig {
+				hold_ms: 500,
+				..Default::default()
+			},
+		});
+		let start = Instant::now();
+		let _ = remap.apply(BACK_FLAG | A_FLAG, start);
+
+		remap.reset();
+		assert_eq!(remap.next_deadline(), None);
+		let later = start + Duration::from_secs(1);
+		assert_eq!(remap.advance(later), (0, HoldTransition::None));
+		assert_eq!(remap.apply(0, later), (0, HoldTransition::None), "a tap of Back");
 	}
 }

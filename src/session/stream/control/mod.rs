@@ -85,6 +85,10 @@ const PEER_TIMEOUT_MS: u32 = 30_000;
 /// ENet's retry limit (its default).
 const PEER_TIMEOUT_LIMIT: u32 = 32;
 
+/// Time without a packet from the client after which its held input is released: a game must not run
+/// on with a pressed stick. Moonlight clients ping every 100 ms.
+const CLIENT_SILENCE: Duration = Duration::from_secs(2);
+
 const ENCRYPTION_TAG_LENGTH: usize = 16;
 // Sequence number + tag + control message id.
 const MINIMUM_ENCRYPTED_LENGTH: usize = 4 + ENCRYPTION_TAG_LENGTH + 4;
@@ -523,6 +527,37 @@ fn send_hdr_state(
 	tracing::debug!("Sent HDR mode ({label}) to client: enabled={}", state.enabled);
 }
 
+/// Whether the connected client may hold input, and since when it is silent.
+struct ClientInput {
+	last_packet: Instant,
+	released: bool,
+}
+
+impl ClientInput {
+	fn new(now: Instant) -> Self {
+		Self {
+			last_packet: now,
+			released: true,
+		}
+	}
+
+	fn packet_arrived(&mut self, now: Instant) {
+		self.last_packet = now;
+		self.released = false;
+	}
+
+	fn is_silent(&self, now: Instant) -> bool {
+		now.saturating_duration_since(self.last_packet) >= CLIENT_SILENCE
+	}
+
+	/// Release what the client holds, unless that happened since its last packet.
+	async fn release(&mut self, input_handler: &InputHandler) {
+		if !std::mem::replace(&mut self.released, true) {
+			input_handler.release_all().await;
+		}
+	}
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_control_loop(
 	stream_timeout: u64,
@@ -551,6 +586,7 @@ async fn run_control_loop(
 	let mut network_failing = false;
 	// Track which peer slot the client is connected to.
 	let mut connected_peer: Option<tokio_enet::PeerId> = None;
+	let mut client_input = ClientInput::new(Instant::now());
 
 	while !stop_session_manager.is_shutdown_triggered() {
 		// Check if the timeout has passed.
@@ -564,6 +600,7 @@ async fn run_control_loop(
 			&& let Some(peer_id) = connected_peer.take()
 		{
 			tracing::info!("A browser took over the session; ending the Moonlight client's stream.");
+			client_input.release(&input_handler).await;
 			let key = context.keys_rx.borrow().remote_input_key.clone();
 			send_to_peer(
 				&mut host,
@@ -603,9 +640,17 @@ async fn run_control_loop(
 		}
 		network_failing = serviced.is_err();
 
+		// Only when no packet waits, so that a pause of this loop does not count as silence.
+		if !matches!(serviced, Ok(Some(_))) && connected_peer.is_some() && client_input.is_silent(Instant::now()) {
+			client_input.release(&input_handler).await;
+		}
+
 		match serviced {
 			Ok(Some(Event::Connect { peer_id, .. })) => {
 				connected_peer = Some(peer_id);
+				// Whoever streamed before this client, a browser included, can have left input held.
+				input_handler.release_all().await;
+				client_input = ClientInput::new(Instant::now());
 				if let Some(peer) = host.peer_mut(peer_id) {
 					peer.set_timeout(PEER_TIMEOUT_LIMIT, RESEND_TIMEOUT_MS, PEER_TIMEOUT_MS);
 				}
@@ -613,9 +658,15 @@ async fn run_control_loop(
 			Ok(Some(Event::Disconnect { peer_id, .. })) => {
 				if connected_peer == Some(peer_id) {
 					connected_peer = None;
+					client_input.release(&input_handler).await;
 				}
 			},
-			Ok(Some(Event::Receive { ref packet, .. })) => {
+			Ok(Some(Event::Receive {
+				peer_id, ref packet, ..
+			})) => {
+				if connected_peer == Some(peer_id) {
+					client_input.packet_arrived(Instant::now());
+				}
 				let mut control_message = match ControlMessage::from_bytes(packet.data()) {
 					Ok(control_message) => control_message,
 					Err(()) => continue,
@@ -758,7 +809,7 @@ mod tests {
 	fn new_host() -> Host {
 		Host::new(HostConfig {
 			address: Some("127.0.0.1:0".parse().unwrap()),
-			peer_count: 1,
+			peer_count: 2,
 			channel_limit: 0x30,
 			..Default::default()
 		})
@@ -769,6 +820,7 @@ mod tests {
 	struct TestStream {
 		address: SocketAddr,
 		feedback: FeedbackSender,
+		input: Arc<InputHandler>,
 		keepalive: KeepAlive,
 		stop: ShutdownManager<SessionShutdownReason>,
 	}
@@ -783,8 +835,8 @@ mod tests {
 				stop.clone(),
 				GamepadConfig::default(),
 				"test".to_string(),
-			)
-			.unwrap();
+			);
+			let input = Arc::new(input.unwrap());
 			let keys = watch::channel(crate::session::SessionKeyData {
 				remote_input_key: KEY.to_vec(),
 				remote_input_key_id: 0,
@@ -804,7 +856,7 @@ mod tests {
 					keys_rx: keys.1,
 					hdr: false,
 				},
-				Arc::new(input),
+				input.clone(),
 				stop.clone(),
 				hdr.1,
 				keepalive.clone(),
@@ -814,6 +866,7 @@ mod tests {
 			Self {
 				address,
 				feedback,
+				input,
 				keepalive,
 				stop,
 			}
@@ -962,6 +1015,61 @@ mod tests {
 		let took = sent.elapsed();
 		assert!(!lose_next.load(Ordering::Relaxed), "nothing was lost");
 		assert!(took < Duration::from_secs(5), "took {took:?}");
+	}
+
+	/// The key A, pressed.
+	const KEY_DOWN: [u8; 18] = [0x06, 0x02, 14, 0, 0, 0, 0, 10, 0x03, 0, 0, 0, 0x00, 0x41, 0x80, 0, 0, 0];
+
+	#[tokio::test]
+	async fn a_disconnect_releases_held_input() {
+		let stream = TestStream::start();
+		let mut client = TestClient::connect(stream.address).await;
+		client.send(&KEY_DOWN);
+		stream.ping(&mut client).await;
+		assert!(stream.input.holds_input());
+
+		client.host.peer_mut(client.peer).unwrap().disconnect(0);
+		client.wait_for("the release", |_| !stream.input.holds_input()).await;
+	}
+
+	/// The old connection of a client that lost its network lives on for 30 seconds.
+	#[tokio::test]
+	async fn a_new_connection_releases_held_input() {
+		let stream = TestStream::start();
+		let mut client = TestClient::connect(stream.address).await;
+		client.send(&KEY_DOWN);
+		stream.ping(&mut client).await;
+		assert!(stream.input.holds_input());
+
+		let mut client = TestClient::connect(stream.address).await;
+		stream.ping(&mut client).await;
+		assert!(!stream.input.holds_input());
+	}
+
+	#[tokio::test]
+	async fn a_silent_client_loses_held_input() {
+		let stream = TestStream::start();
+		let mut client = TestClient::connect(stream.address).await;
+		client.send(&KEY_DOWN);
+		stream.ping(&mut client).await;
+		assert!(stream.input.holds_input());
+
+		// ENet still answers for the client, so the connection stays.
+		client.wait_for("the release", |_| !stream.input.holds_input()).await;
+		assert!(stream.keepalive.elapsed() >= CLIENT_SILENCE - Duration::from_millis(100));
+
+		client.send(&KEY_DOWN);
+		stream.ping(&mut client).await;
+		assert!(stream.input.holds_input(), "the client can go on after its silence");
+	}
+
+	#[test]
+	fn silence_counts_from_the_last_packet() {
+		let start = Instant::now();
+		let mut client = ClientInput::new(start);
+		client.packet_arrived(start + CLIENT_SILENCE);
+		assert!(!client.is_silent(start + CLIENT_SILENCE * 2 - Duration::from_millis(1)));
+		assert!(client.is_silent(start + CLIENT_SILENCE * 2));
 	}
 
 	#[tokio::test]

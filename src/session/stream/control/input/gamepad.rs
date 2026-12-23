@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use inputtino::{
 	BatteryState as InputtinoBatterState, DeviceDefinition, Joypad, JoypadMotionType, JoypadStickPosition, PS5Joypad,
 	SwitchJoypad, XboxOneJoypad,
@@ -343,6 +345,9 @@ pub(crate) struct Gamepad {
 	/// The underlying inputtino joypad, used to inject button presses, stick
 	/// positions, triggers, touchpad events, and motion data.
 	gamepad: inputtino::Joypad,
+
+	/// The fingers on the touchpad.
+	fingers: BTreeSet<u32>,
 }
 
 impl Gamepad {
@@ -463,7 +468,10 @@ impl Gamepad {
 			crate::sandbox::announce_nodes(device_tag, &nodes);
 		}
 
-		Ok(Self { gamepad })
+		Ok(Self {
+			gamepad,
+			fingers: BTreeSet::new(),
+		})
 	}
 
 	/// Apply button flags to the gamepad.
@@ -482,15 +490,31 @@ impl Gamepad {
 			.set_triggers(update.left_trigger as i16, update.right_trigger as i16);
 	}
 
+	/// Let go of everything that is held, as if the player put the gamepad down.
+	pub fn release(&mut self) {
+		self.set_pressed(0);
+		self.gamepad.set_stick(JoypadStickPosition::LS, 0, 0);
+		self.gamepad.set_stick(JoypadStickPosition::RS, 0, 0);
+		self.gamepad.set_triggers(0, 0);
+		if let Joypad::PS5(gamepad) = &self.gamepad {
+			for finger in std::mem::take(&mut self.fingers) {
+				gamepad.release_finger(finger);
+			}
+			gamepad.set_motion(JoypadMotionType::GYROSCOPE, 0.0, 0.0, 0.0);
+		}
+	}
+
 	pub fn touch(&mut self, touch: &GamepadTouch) {
 		if let Joypad::PS5(gamepad) = &self.gamepad {
 			if touch.pressure > 0.5 {
+				self.fingers.insert(touch.pointer_id);
 				gamepad.place_finger(
 					touch.pointer_id,
 					(touch.x * PS5Joypad::TOUCHPAD_WIDTH as f32) as u16,
 					(touch.y * PS5Joypad::TOUCHPAD_HEIGHT as f32) as u16,
 				);
 			} else {
+				self.fingers.remove(&touch.pointer_id);
 				gamepad.release_finger(touch.pointer_id);
 			}
 		}

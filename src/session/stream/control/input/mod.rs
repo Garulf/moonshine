@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 
 use self::gamepad::Gamepad;
 use self::gamepad::GamepadConfig;
+use self::held::HeldInput;
 use self::remap::{HoldToHome, HoldTransition};
 use self::touch::{Pen, PenToolKind, PointerEventKind, Touch};
 use crate::session::compositor::input::{CompositorInput, scroll};
@@ -24,6 +25,7 @@ use self::{
 use crate::session::stream::control::{FeedbackCommand, FeedbackSender};
 
 pub(crate) mod gamepad;
+mod held;
 mod keyboard;
 mod mouse;
 mod remap;
@@ -136,9 +138,16 @@ impl InputEvent {
 	}
 }
 
+enum GamepadMessage {
+	Event(InputEvent, FeedbackSender),
+	/// Let go of everything held on the gamepads. They stay plugged in.
+	ReleaseAll,
+}
+
 pub(crate) struct InputHandler {
 	compositor: CompositorInput,
-	gamepad_tx: mpsc::Sender<(InputEvent, FeedbackSender)>,
+	held: std::sync::Mutex<HeldInput>,
+	gamepad_tx: mpsc::Sender<GamepadMessage>,
 }
 
 impl InputHandler {
@@ -166,7 +175,38 @@ impl InputHandler {
 			});
 		});
 
-		Ok(Self { compositor, gamepad_tx })
+		Ok(Self {
+			compositor,
+			held: Default::default(),
+			gamepad_tx,
+		})
+	}
+
+	fn held(&self) -> std::sync::MutexGuard<'_, HeldInput> {
+		self.held.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+
+	/// Send an event to the compositor's seat, and remember what it holds.
+	fn send(&self, event: SeatEvent) {
+		self.held().track(&event);
+		self.compositor.send(event);
+	}
+
+	/// Release every key, button, stick, trigger and finger that the client holds.
+	pub async fn release_all(&self) {
+		let events = self.held().release();
+		for event in events {
+			self.compositor.send(event);
+		}
+		if self.gamepad_tx.send(GamepadMessage::ReleaseAll).await.is_err() {
+			tracing::warn!("Failed to release the gamepads: the input handler stopped.");
+		}
+	}
+
+	/// Whether the client holds a key, a mouse button, a finger or the pen.
+	#[cfg(test)]
+	pub fn holds_input(&self) -> bool {
+		!self.held().is_empty()
 	}
 
 	async fn handle_input(&self, event: InputEvent, feedback: FeedbackSender) -> Result<(), ()> {
@@ -174,27 +214,25 @@ impl InputHandler {
 			InputEvent::KeyDown(key) => {
 				if let Some(code) = key.to_linux_keycode() {
 					tracing::trace!("Pressing key: {key:?} (keycode: {code})");
-					self.compositor.send(SeatEvent::Key { code, pressed: true });
+					self.send(SeatEvent::Key { code, pressed: true });
 				}
 			},
 			InputEvent::KeyUp(key) => {
 				if let Some(code) = key.to_linux_keycode() {
 					tracing::trace!("Releasing key: {key:?} (keycode: {code})");
-					self.compositor.send(SeatEvent::Key { code, pressed: false });
+					self.send(SeatEvent::Key { code, pressed: false });
 				}
 			},
 			InputEvent::MouseMoveAbsolute(event) => {
 				tracing::trace!("Absolute mouse movement: {event:?}");
-				self.compositor.send(self.compositor.pointer_motion(
-					event.x,
-					event.y,
-					event.screen_width,
-					event.screen_height,
-				));
+				self.send(
+					self.compositor
+						.pointer_motion(event.x, event.y, event.screen_width, event.screen_height),
+				);
 			},
 			InputEvent::MouseMoveRelative(event) => {
 				tracing::trace!("Moving mouse relative: {event:?}");
-				self.compositor.send(SeatEvent::PointerMotionDelta {
+				self.send(SeatEvent::PointerMotionDelta {
 					dx: f64::from(event.x),
 					dy: f64::from(event.y),
 				});
@@ -202,20 +240,20 @@ impl InputHandler {
 			InputEvent::MouseButtonDown(button) => {
 				tracing::trace!("Pressing mouse button: {button:?}");
 				let code: u32 = button.into();
-				self.compositor.send(SeatEvent::PointerButton { code, pressed: true });
+				self.send(SeatEvent::PointerButton { code, pressed: true });
 			},
 			InputEvent::MouseButtonUp(button) => {
 				tracing::trace!("Releasing mouse button: {button:?}");
 				let code: u32 = button.into();
-				self.compositor.send(SeatEvent::PointerButton { code, pressed: false });
+				self.send(SeatEvent::PointerButton { code, pressed: false });
 			},
 			InputEvent::MouseScrollVertical(event) => {
 				tracing::trace!("Scrolling vertically: {event:?}");
-				self.compositor.send(scroll(event.amount, false));
+				self.send(scroll(event.amount, false));
 			},
 			InputEvent::MouseScrollHorizontal(event) => {
 				tracing::trace!("Scrolling horizontally: {event:?}");
-				self.compositor.send(scroll(event.amount, true));
+				self.send(scroll(event.amount, true));
 			},
 			InputEvent::Touch(event) => {
 				tracing::trace!("Touch input: {event:?}");
@@ -229,21 +267,22 @@ impl InputHandler {
 					PointerEventKind::Hover | PointerEventKind::ButtonOnly | PointerEventKind::HoverLeave => None,
 				};
 				if let Some(seat_event) = seat_event {
+					self.held().track(&seat_event);
 					self.compositor.send_touch(seat_event);
 				}
 			},
 			InputEvent::Pen(event) => {
 				tracing::trace!("Pen input: {event:?}");
-				self.compositor.send(pen_event(&self.compositor, &event));
+				self.send(pen_event(&self.compositor, &event));
 			},
 			InputEvent::Utf8Text(text) => {
 				tracing::trace!("Typing clipboard text.");
-				self.compositor.send(SeatEvent::Text(text));
+				self.send(SeatEvent::Text(text));
 			},
 			// Gamepad events: forward to gamepad handler thread.
 			gamepad_event => {
 				self.gamepad_tx
-					.send((gamepad_event, feedback))
+					.send(GamepadMessage::Event(gamepad_event, feedback))
 					.await
 					.map_err(|e| tracing::warn!("Failed to send gamepad event: {e}"))?;
 			},
@@ -325,6 +364,16 @@ impl GamepadSlot {
 		self.maybe_fire_rumble(transition, now)
 	}
 
+	/// Let go of everything, and end the hold-to-Home pulse. Without the remap's reset, its next
+	/// deadline would press the held buttons again.
+	fn release(&mut self) {
+		self.remap.reset();
+		self.gamepad.release();
+		if self.home_rumble_off_at.take().is_some() {
+			self.send_rumble(0, 0);
+		}
+	}
+
 	/// The next time at which `advance()` should be called, or `None`.
 	/// Includes both remap deadlines and the rumble turn-off deadline.
 	fn next_deadline(&self) -> Option<Instant> {
@@ -372,7 +421,7 @@ impl GamepadSlot {
 }
 
 async fn run_gamepad_handler(
-	mut command_rx: mpsc::Receiver<(InputEvent, FeedbackSender)>,
+	mut command_rx: mpsc::Receiver<GamepadMessage>,
 	stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	gamepad_config: GamepadConfig,
 	device_tag: String,
@@ -388,7 +437,19 @@ async fn run_gamepad_handler(
 	let timer_wake_for_timer = timer_wake.clone();
 	tokio::task::spawn_local(run_timer_task(gamepads_timer, timer_wake_for_timer));
 
-	while let Ok(Some((command, feedback_tx))) = stop_session_manager.wrap_cancel(command_rx.recv()).await {
+	while let Ok(Some(message)) = stop_session_manager.wrap_cancel(command_rx.recv()).await {
+		let (command, feedback_tx) = match message {
+			GamepadMessage::Event(event, feedback_tx) => (event, feedback_tx),
+			GamepadMessage::ReleaseAll => {
+				gamepads
+					.lock()
+					.await
+					.iter_mut()
+					.flatten()
+					.for_each(GamepadSlot::release);
+				continue;
+			},
+		};
 		match command {
 			InputEvent::GamepadInfo(gamepad) => {
 				tracing::debug!("Gamepad info: {gamepad:?}");
