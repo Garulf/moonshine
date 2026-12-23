@@ -1,4 +1,5 @@
 use crate::sandbox::SandboxConfig;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -8,6 +9,7 @@ use tokio::sync::{Mutex, broadcast, watch};
 use crate::ShutdownReason;
 use crate::gpu::GpuContext;
 use crate::session::InitializedSession;
+use crate::session::LaunchedSession;
 use crate::session::SessionContext;
 use crate::session::SessionKeyData;
 use crate::session::SessionKeys;
@@ -25,7 +27,12 @@ use crate::session::stream::video::VideoStreamContext;
 use crate::session::stream::video::{StatsSender, StreamEvent, StreamInfo};
 use crate::session::stream::video::{VideoChromaSampling, VideoDynamicRange, VideoFormat};
 
+#[cfg(test)]
+mod tests;
+
 const SESSION_SHUTDOWN_TIMEOUT_SECS: u64 = 10;
+
+type Launch = Pin<Box<dyn Future<Output = Result<LaunchedSession, ()>> + Send>>;
 
 /// Where a session is in its lifecycle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,6 +113,9 @@ struct SessionManagerInner {
 
 	/// The Vulkan objects every session shares (see `crate::gpu`).
 	gpu: GpuContext,
+
+	/// Launches a session: `InitializedSession::launch`, except in tests.
+	launch: Arc<dyn Fn(InitializedSession) -> Launch + Send + Sync>,
 
 	/// Names the sessions' systemd unit and PulseAudio socket directory.
 	session_name: String,
@@ -247,6 +257,7 @@ impl SessionManager {
 		let inner = SessionManagerInner {
 			compositor_config,
 			gpu,
+			launch: Arc::new(|session| Box::pin(session.launch())),
 			session_name: session_name.to_string(),
 			video_config,
 			audio_config,
@@ -452,10 +463,10 @@ impl SessionManager {
 
 	/// Launch the session by starting the compositor and application, but don't start streams until RTSP ANNOUNCE is received.
 	pub async fn launch_session(&self) -> Result<(), ()> {
-		let session = {
+		let launch = {
 			let mut guard = self.inner.lock().await;
 			match guard.session.take() {
-				Some(SessionState::Initialized(session)) => session,
+				Some(SessionState::Initialized(session)) => (guard.launch)(session),
 				Some(SessionState::Launched(launched)) => {
 					guard.session = Some(SessionState::Launched(launched));
 					tracing::warn!("LaunchSession rejected: session already launched");
@@ -474,7 +485,7 @@ impl SessionManager {
 		};
 
 		tracing::info!("Launching session (starting compositor and app).");
-		match session.launch().await {
+		match launch.await {
 			Ok(launched) => {
 				let mut guard = self.inner.lock().await;
 				guard.session = Some(SessionState::Launched(launched));

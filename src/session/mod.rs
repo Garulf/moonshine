@@ -266,6 +266,20 @@ impl InitializedSession {
 			hdr_metadata_rx,
 		})
 	}
+
+	/// Launch without a compositor and a sandbox: those need a GPU and bubblewrap.
+	#[cfg(test)]
+	pub(crate) fn launch_for_tests(self, application: Application) -> LaunchedSession {
+		LaunchedSession {
+			context: self.context,
+			application,
+			video_stream: self.video_stream,
+			launched_compositor: LaunchedCompositor::for_tests(),
+			audio: self.audio_stream,
+			control_stream: self.control_stream,
+			hdr_metadata_rx: self.hdr_metadata_rx,
+		}
+	}
 }
 
 /// Launched session state — compositor and app running, waiting for RTSP negotiation.

@@ -138,7 +138,8 @@ pub(crate) struct ApplicationContext {
 /// An application in its sandbox. Dropping it stops the application.
 pub(crate) struct Application {
 	config: ApplicationConfig,
-	_sandbox: Box<SandboxedApplication>,
+	/// A [`SandboxedApplication`], except in tests.
+	_sandbox: Box<dyn Send>,
 }
 
 impl Application {
@@ -192,6 +193,15 @@ impl Application {
 			config,
 			_sandbox: Box::new(sandbox),
 		})
+	}
+
+	/// An application without a sandbox. Dropping it drops `sandbox`.
+	#[cfg(test)]
+	pub fn for_tests(sandbox: impl Send + 'static) -> Self {
+		Self {
+			config: ApplicationConfig::default(),
+			_sandbox: Box::new(sandbox),
+		}
 	}
 }
 

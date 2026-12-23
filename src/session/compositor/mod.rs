@@ -433,6 +433,19 @@ impl LaunchedCompositor {
 	pub fn hdr(&self) -> bool {
 		self.ready.hdr
 	}
+
+	/// A compositor that does not run.
+	#[cfg(test)]
+	pub fn for_tests() -> Self {
+		Self {
+			ready: CompositorReady {
+				xdisplay: 0,
+				wayland_display: String::new(),
+				hdr: false,
+				env: Vec::new(),
+			},
+		}
+	}
 }
 
 #[cfg(test)]
