@@ -1,5 +1,7 @@
 use std::io::IoSlice;
 use std::mem::offset_of;
+use std::ops::ControlFlow;
+use std::time::{Duration, Instant};
 
 use quinn_udp::{UdpSockRef, UdpSocketState};
 use socket2::{MsgHdr, SockAddr, SockRef};
@@ -60,6 +62,73 @@ fn usable_send_buffer(reported: usize) -> usize {
 	reported / 2
 }
 
+/// How long sends must work before an outage is over. Without it, a link that comes and goes
+/// would be reported many times per second.
+const OUTAGE_OVER_AFTER: Duration = Duration::from_secs(1);
+
+/// Whether no packet can be sent to the client for now, whatever its size.
+fn is_network_error(error: &std::io::Error) -> bool {
+	matches!(
+		error.raw_os_error(),
+		Some(
+			libc::ENETUNREACH
+				| libc::EHOSTUNREACH
+				| libc::ENETDOWN
+				| libc::EHOSTDOWN
+				| libc::EADDRNOTAVAIL
+				| libc::EACCES
+				| libc::EPERM
+		)
+	)
+}
+
+/// How sending a batch went.
+#[derive(Default)]
+struct BatchOutcome {
+	/// Chunks sent per shard because the kernel rejected the GSO send.
+	fallback_chunks: u32,
+	/// Why packets were not sent, for the first of them.
+	error: Option<std::io::Error>,
+}
+
+impl BatchOutcome {
+	/// Record a packet that was not sent. Breaks when the rest of the batch would fail as well.
+	fn packet_failed(&mut self, error: std::io::Error) -> ControlFlow<()> {
+		let network_error = is_network_error(&error);
+		self.error.get_or_insert(error);
+		if network_error {
+			ControlFlow::Break(())
+		} else {
+			ControlFlow::Continue(())
+		}
+	}
+}
+
+/// Tells when failing sends start and stop, so that each outage is reported once.
+#[derive(Default)]
+struct OutageTracker {
+	/// When the first and the last failure of the current outage were.
+	outage: Option<(Instant, Instant)>,
+}
+
+impl OutageTracker {
+	/// Returns whether an outage starts with this failure.
+	fn failed(&mut self, now: Instant) -> bool {
+		let started = self.outage.map_or(now, |(started, _)| started);
+		self.outage.replace((started, now)).is_none()
+	}
+
+	/// Returns how long the outage lasted that is now over, if any.
+	fn succeeded(&mut self, now: Instant) -> Option<Duration> {
+		let (started, last) = self.outage?;
+		if now.duration_since(last) < OUTAGE_OVER_AFTER {
+			return None;
+		}
+		self.outage = None;
+		Some(last.duration_since(started))
+	}
+}
+
 /// UDP socket for the video stream, with Generic Segmentation Offload.
 ///
 /// Shard batches are sent as GSO super-packets sized to the kernel's segment-count
@@ -74,6 +143,7 @@ pub(crate) struct UdpGsoSocket {
 	/// The most shards one send may hold; 1 without GSO support.
 	max_gso_segments: usize,
 	pacer: Option<Pacer>,
+	outages: OutageTracker,
 }
 
 impl UdpGsoSocket {
@@ -94,6 +164,7 @@ impl UdpGsoSocket {
 			socket,
 			max_gso_segments,
 			pacer: None,
+			outages: OutageTracker::default(),
 		})
 	}
 
@@ -163,50 +234,89 @@ impl UdpGsoSocket {
 
 	/// Send a shard batch to `addr`, spread over time when pacing is on.
 	///
-	/// Returns the number of chunks that fell back to per-shard sends because
-	/// the kernel rejected the GSO send (0 on success).
+	/// Gives up on the rest of the batch when the network is unreachable. Returns the
+	/// number of chunks that fell back to per-shard sends because the kernel rejected
+	/// the GSO send (0 on success).
 	pub async fn send_batch(&mut self, batch: &ShardBatch, addr: std::net::SocketAddr) -> u32 {
-		let shard_size = batch.shard_size();
-		if shard_size == 0 {
+		if batch.shard_size() == 0 {
 			return 0;
 		}
+		let mut outcome = BatchOutcome::default();
+		let _ = self
+			.send_bursts(batch.as_bytes(), batch.shard_size(), addr, &mut outcome)
+			.await;
+		self.report_outage(outcome.error, addr);
+		outcome.fallback_chunks
+	}
+
+	fn report_outage(&mut self, error: Option<std::io::Error>, addr: std::net::SocketAddr) {
+		let now = Instant::now();
+		if let Some(e) = error {
+			if self.outages.failed(now) {
+				tracing::warn!(
+					"Failed to send video packets to {addr}: {e}. This is not repeated until sending works."
+				);
+			}
+		} else if let Some(outage) = self.outages.succeeded(now) {
+			tracing::info!(
+				"Video packets are sent again after failing for {:.1} s.",
+				outage.as_secs_f64()
+			);
+		}
+	}
+
+	async fn send_bursts(
+		&mut self,
+		bytes: &[u8],
+		shard_size: usize,
+		addr: std::net::SocketAddr,
+		outcome: &mut BatchOutcome,
+	) -> ControlFlow<()> {
 		let Some(pacer) = &mut self.pacer else {
-			return self.send_burst(batch.as_bytes(), shard_size, addr).await;
+			return self.send_burst(bytes, shard_size, addr, outcome).await;
 		};
 
 		pacer.start_frame();
-		let mut failed_chunks = 0;
-		for burst in batch.as_bytes().chunks(PACED_SHARDS_PER_BURST * shard_size) {
+		for burst in bytes.chunks(PACED_SHARDS_PER_BURST * shard_size) {
 			if let Some(pacer) = &mut self.pacer
 				&& let Err(e) = pacer.wait(wire_bytes(burst.len(), shard_size)).await
 			{
 				tracing::warn!("Failed to pace video packets: {e}");
 			}
-			failed_chunks += self.send_burst(burst, shard_size, addr).await;
+			self.send_burst(burst, shard_size, addr, outcome).await?;
 		}
-		failed_chunks
+		ControlFlow::Continue(())
 	}
 
 	/// Send a contiguous buffer of equal-sized shards as fast as possible, as GSO chunks
 	/// sized to the kernel's segment and datagram caps; a frame's batch routinely exceeds both.
-	async fn send_burst(&mut self, bytes: &[u8], shard_size: usize, addr: std::net::SocketAddr) -> u32 {
-		let mut failed_chunks = 0u32;
+	async fn send_burst(
+		&mut self,
+		bytes: &[u8],
+		shard_size: usize,
+		addr: std::net::SocketAddr,
+		outcome: &mut BatchOutcome,
+	) -> ControlFlow<()> {
 		let mut rest = bytes;
 		while !rest.is_empty() {
 			let chunk_size = gso_segments_per_send(self.max_gso_segments, shard_size) * shard_size;
 			let (chunk, unsent) = rest.split_at(chunk_size.min(rest.len()));
 			rest = unsent;
 			// Some network drivers reject GSO for a single packet.
-			if chunk.len() <= shard_size {
-				self.send_shards(chunk, shard_size, addr).await;
-			} else if let Err(e) = self.send_segments(chunk, shard_size, addr).await {
-				failed_chunks += 1;
+			if chunk.len() > shard_size {
+				let Err(e) = self.send_segments(chunk, shard_size, addr).await else {
+					continue;
+				};
+				if is_network_error(&e) {
+					return outcome.packet_failed(e);
+				}
 				tracing::debug!("GSO send failed ({e}), falling back to per-shard sends for this chunk");
+				outcome.fallback_chunks += 1;
 				self.remember_gso_rejection(&e);
-				self.send_shards(chunk, shard_size, addr).await;
 			}
+			self.send_shards(chunk, shard_size, addr, outcome).await?;
 		}
-		failed_chunks
+		ControlFlow::Continue(())
 	}
 
 	/// Send `chunk` as one datagram that the kernel, or the network card, splits into shards.
@@ -243,19 +353,25 @@ impl UdpGsoSocket {
 	}
 
 	/// Send a contiguous buffer of equal-sized shards as individual UDP packets.
-	async fn send_shards(&self, bytes: &[u8], shard_size: usize, addr: std::net::SocketAddr) {
+	async fn send_shards(
+		&self,
+		bytes: &[u8],
+		shard_size: usize,
+		addr: std::net::SocketAddr,
+		outcome: &mut BatchOutcome,
+	) -> ControlFlow<()> {
 		for shard in bytes.chunks(shard_size) {
 			if let Err(e) = self.socket.send_to(shard, addr).await {
-				tracing::warn!("Failed to send packet to client: {e}");
+				outcome.packet_failed(e)?;
 			}
 		}
+		ControlFlow::Continue(())
 	}
 }
 
 #[cfg(test)]
 mod tests {
 	use std::mem::MaybeUninit;
-	use std::time::{Duration, Instant};
 
 	use socket2::{MaybeUninitSlice, MsgHdrMut};
 
@@ -378,6 +494,56 @@ mod tests {
 		.await
 		.expect("shards were lost");
 		classes
+	}
+
+	#[tokio::test]
+	async fn a_batch_is_given_up_when_the_network_is_unreachable() {
+		// The kernel refuses broadcasts from a socket that didn't ask for them.
+		let unreachable = "255.255.255.255:9".parse().unwrap();
+		let batch = ShardBuf::new(1000, 1000, 0).into_batch();
+		for max_gso_segments in [64, 1] {
+			let mut socket = UdpGsoSocket::new("0.0.0.0", 0).await.unwrap();
+			socket.max_gso_segments = max_gso_segments;
+			// The whole batch would take minutes.
+			socket.set_pacing(50_000).unwrap();
+			let fallback_chunks = tokio::time::timeout(Duration::from_secs(20), socket.send_batch(&batch, unreachable))
+				.await
+				.expect("went on after a network error");
+			assert_eq!(fallback_chunks, 0);
+			assert!(socket.outages.outage.is_some());
+			assert_eq!(socket.max_gso_segments, max_gso_segments);
+		}
+	}
+
+	#[test]
+	fn only_network_errors_give_up_on_a_batch() {
+		let mut outcome = BatchOutcome::default();
+		for packet_error in [libc::EMSGSIZE, libc::ENOBUFS, libc::EINVAL] {
+			let error = std::io::Error::from_raw_os_error(packet_error);
+			assert!(outcome.packet_failed(error).is_continue());
+		}
+		for network_error in [libc::ENETUNREACH, libc::EHOSTUNREACH, libc::ENETDOWN] {
+			let error = std::io::Error::from_raw_os_error(network_error);
+			assert!(outcome.packet_failed(error).is_break());
+		}
+		assert_eq!(outcome.error.unwrap().raw_os_error(), Some(libc::EMSGSIZE));
+	}
+
+	#[test]
+	fn an_outage_is_reported_once() {
+		let start = Instant::now();
+		let at = |millis| start + Duration::from_millis(millis);
+		let mut outages = OutageTracker::default();
+		assert_eq!(outages.succeeded(start), None);
+		assert!(outages.failed(start));
+		assert!(!outages.failed(at(16)));
+		// A frame in between doesn't end it.
+		assert_eq!(outages.succeeded(at(32)), None);
+		assert!(!outages.failed(at(3_000)));
+		assert_eq!(outages.succeeded(at(3_016)), None);
+		assert_eq!(outages.succeeded(at(4_000)), Some(Duration::from_secs(3)));
+		assert_eq!(outages.succeeded(at(4_016)), None);
+		assert!(outages.failed(at(5_000)));
 	}
 
 	#[test]
