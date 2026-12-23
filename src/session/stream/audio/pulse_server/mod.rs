@@ -30,6 +30,10 @@ const MAX_OUTGOING_BUFFER: usize = 64 * 1024 * 1024;
 /// For 5ms frames: 200 Hz; for 10ms frames: 100 Hz.
 pub(crate) const DEFAULT_CLOCK_RATE_HZ: u32 = 200;
 
+/// Clock ticks to run for one late wakeup, at most: what the encoder's queue holds. The rest of a
+/// longer gap stays silent, so that playback does not rush through it.
+const MAX_TICKS_PER_WAKEUP: u64 = 3;
+
 const SINK_NAME: &str = "moonshine";
 
 /// The source that plays the client's microphone.
@@ -465,7 +469,7 @@ impl PulseServer {
 						// A wakeup can race its own drain and find no expirations
 						// left to read (EAGAIN); skip the tick, don't kill the session.
 						match self.clock.read() {
-							Ok(_) => self.clock_tick()?,
+							Ok(expired) => self.run_ticks(expired)?,
 							Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => (),
 							Err(e) => return Err(e.into()),
 						}
@@ -700,6 +704,17 @@ impl PulseServer {
 		self.update_microphone_wanted();
 	}
 
+	/// Run the clock ticks that passed since the last wakeup.
+	fn run_ticks(&mut self, expired: u64) -> Result<(), Error> {
+		if expired > MAX_TICKS_PER_WAKEUP {
+			tracing::debug!("The audio clock woke up {expired} ticks late, skipping some.");
+		}
+		for _ in 0..expired.min(MAX_TICKS_PER_WAKEUP) {
+			self.clock_tick()?;
+		}
+		Ok(())
+	}
+
 	fn clock_tick(&mut self) -> Result<(), Error> {
 		let mut done_draining = Vec::new();
 
@@ -900,27 +915,52 @@ mod tests {
 
 	const CLIENT: mio::Token = mio::Token(1024);
 
-	/// A server without a clock thread, whose only client is the other end of the returned socket.
-	fn server_with_client() -> (PulseServer, std::os::unix::net::UnixStream) {
-		let dir = tempfile::tempdir().unwrap();
-		let listener = std::os::unix::net::UnixListener::bind(dir.path().join("native")).unwrap();
-		let (frame_tx, _) = crossbeam_channel::bounded(3);
-		let (_, frame_recycle_rx) = crossbeam_channel::bounded(3);
-		let mut server =
-			PulseServer::new(listener, AudioChannels::Stereo, 5, frame_tx, frame_recycle_rx, None).unwrap();
+	/// A server that the test drives tick by tick, with one client.
+	struct TestServer {
+		server: PulseServer,
+		peer: std::os::unix::net::UnixStream,
+		frames: crossbeam_channel::Receiver<AudioFrame>,
+		_recycled: crossbeam_channel::Sender<AudioFrame>,
+	}
 
-		let (socket, peer) = std::os::unix::net::UnixStream::pair().unwrap();
-		socket.set_nonblocking(true).unwrap();
-		server
-			.add_client(CLIENT, 1, mio::net::UnixStream::from_std(socket))
-			.unwrap();
-		(server, peer)
+	impl TestServer {
+		fn new() -> Self {
+			let dir = tempfile::tempdir().unwrap();
+			let listener = std::os::unix::net::UnixListener::bind(dir.path().join("native")).unwrap();
+			let (frame_tx, frames) = crossbeam_channel::bounded(16);
+			let (_recycled, frame_recycle_rx) = crossbeam_channel::bounded(3);
+			let mut server =
+				PulseServer::new(listener, AudioChannels::Stereo, 5, frame_tx, frame_recycle_rx, None).unwrap();
+
+			let (socket, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+			socket.set_nonblocking(true).unwrap();
+			server
+				.add_client(CLIENT, 1, mio::net::UnixStream::from_std(socket))
+				.unwrap();
+			Self {
+				server,
+				peer,
+				frames,
+				_recycled,
+			}
+		}
+	}
+
+	#[test]
+	fn a_late_wakeup_makes_up_for_a_few_ticks_only() {
+		let mut test = TestServer::new();
+		for (expired, frames) in [(0, 0), (1, 1), (3, 3), (400, 3)] {
+			test.server.run_ticks(expired).unwrap();
+			assert_eq!(test.frames.try_iter().count(), frames, "{expired} ticks");
+		}
 	}
 
 	/// The end of the stream can come with the last message, before epoll reports the hang-up.
 	#[test]
 	fn a_client_that_closes_after_its_last_message_is_answered_and_removed() {
-		let (mut server, mut peer) = server_with_client();
+		let TestServer {
+			mut server, mut peer, ..
+		} = TestServer::new();
 		pulse::write_command_message(&mut peer, 7, &pulse::Command::Stat, pulse::MAX_VERSION).unwrap();
 		peer.write_all(&[0; 3]).unwrap();
 		peer.shutdown(std::net::Shutdown::Write).unwrap();
