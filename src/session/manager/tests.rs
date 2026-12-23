@@ -184,3 +184,109 @@ async fn a_rejected_resume_leaves_the_running_client_alone() {
 	assert_eq!(phase(&manager).await, Some(SessionPhase::Active));
 	manager.stop_session().await.unwrap();
 }
+
+const SOON: Duration = Duration::from_millis(300);
+
+/// Let the session's time to start the streams run out soon.
+async fn expect_play_soon(manager: &SessionManager) {
+	let guard = manager.inner.lock().await;
+	guard.play_deadline.send_replace(Some(Instant::now() + SOON));
+}
+
+async fn wait_until_stopped(manager: &SessionManager) {
+	let stopped = async {
+		while phase(manager).await.is_some() {
+			tokio::time::sleep(Duration::from_millis(5)).await;
+		}
+	};
+	tokio::time::timeout(Duration::from_secs(10), stopped)
+		.await
+		.expect("the session should have stopped");
+}
+
+#[tokio::test]
+async fn a_launched_session_stops_when_no_client_starts_the_streams() {
+	let (manager, _folder) = manager(launches_at_once);
+	manager.inner.lock().await.stream_timeout = 0;
+
+	launch(&manager, 1).await;
+	wait_until_stopped(&manager).await;
+
+	// The next game can start.
+	manager.inner.lock().await.stream_timeout = 60;
+	launch(&manager, 2).await;
+	manager.stop_session().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_streaming_session_does_not_wait_for_play() {
+	let (manager, _folder) = manager(launches_at_once);
+	launch(&manager, 1).await;
+	expect_play_soon(&manager).await;
+
+	announce(&manager, VideoFormat::H264).await.unwrap();
+	manager.start_session().await.unwrap();
+	tokio::time::sleep(SOON * 2).await;
+
+	assert_eq!(phase(&manager).await, Some(SessionPhase::Active));
+	manager.stop_session().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_client_can_resume_a_session_that_never_streamed() {
+	let (manager, _folder) = manager(launches_at_once);
+	launch(&manager, 1).await;
+	expect_play_soon(&manager).await;
+
+	manager.stage_resume_keys(keys(2)).await.unwrap();
+	tokio::time::sleep(SOON * 2).await;
+
+	assert_eq!(phase(&manager).await, Some(SessionPhase::Launched));
+	announce(&manager, VideoFormat::H264).await.unwrap();
+	manager.start_session().await.unwrap();
+	assert_eq!(stream_keys(&manager).await, 2);
+	manager.stop_session().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_wait_for_play_does_not_reach_the_next_session() {
+	let (manager, _folder) = manager(launches_at_once);
+	launch(&manager, 1).await;
+	expect_play_soon(&manager).await;
+	manager.stop_session().await.unwrap();
+
+	launch(&manager, 2).await;
+	tokio::time::sleep(SOON * 2).await;
+
+	assert_eq!(phase(&manager).await, Some(SessionPhase::Launched));
+	manager.stop_session().await.unwrap();
+}
+
+#[tokio::test]
+async fn play_before_announce_keeps_the_launched_session() {
+	let (manager, _folder) = manager(launches_at_once);
+	launch(&manager, 1).await;
+
+	assert_eq!(manager.start_session().await, Err(()));
+
+	assert_eq!(phase(&manager).await, Some(SessionPhase::Launched));
+	announce(&manager, VideoFormat::H264).await.unwrap();
+	manager.start_session().await.unwrap();
+	manager.stop_session().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_streams_have_the_size_of_the_compositor() {
+	let (manager, _folder) = manager(launches_at_once);
+	launch(&manager, 1).await;
+
+	let (mut video, audio) = stream(VideoFormat::H264);
+	(video.width, video.height) = (3840, 2160);
+	manager.set_stream_context(video, audio).await.unwrap();
+
+	let guard = manager.inner.lock().await;
+	let video = guard.video_stream_context.as_ref().unwrap();
+	assert_eq!((video.width, video.height), (1920, 1080));
+	drop(guard);
+	manager.stop_session().await.unwrap();
+}

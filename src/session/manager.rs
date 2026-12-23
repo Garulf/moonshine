@@ -1,10 +1,11 @@
 use crate::sandbox::SandboxConfig;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use async_shutdown::ShutdownManager;
 use tokio::sync::{Mutex, broadcast, watch};
+use tokio::time::Instant;
 
 use crate::ShutdownReason;
 use crate::gpu::GpuContext;
@@ -88,6 +89,8 @@ pub enum SessionShutdownReason {
 	ManagerShutdown,
 	/// The session was stopped by the user.
 	UserStopped,
+	/// The application runs, but no client started the streams in time.
+	NoClient,
 	/// The launched application exited.
 	ApplicationStopped,
 	/// Video packet handler stopped unexpectedly.
@@ -162,6 +165,10 @@ struct SessionManagerInner {
 	/// Watchdog task for monitoring unexpected session shutdowns.
 	stop_watcher: Option<tokio::task::JoinHandle<()>>,
 
+	/// When the session stops unless a client has started its streams by then. Only a launched
+	/// session has one: the control stream watches over an active session.
+	play_deadline: watch::Sender<Option<Instant>>,
+
 	/// Starts the video pipeline (used by bench / external callers).
 	video_start: Option<StartSignal>,
 
@@ -194,6 +201,7 @@ impl SessionManagerInner {
 			handle.abort();
 		}
 		self.session = None;
+		self.play_deadline.send_replace(None);
 		self.keys_tx = None;
 		self.video_stream_context = None;
 		self.audio_stream_context = None;
@@ -202,6 +210,12 @@ impl SessionManagerInner {
 		self.session_client = None;
 		self.session_started = None;
 		self.stop = ShutdownManager::new();
+	}
+
+	/// Give a client the stream timeout, from now, to start the streams.
+	fn wait_for_play(&mut self) {
+		let deadline = Instant::now().checked_add(Duration::from_secs(self.stream_timeout));
+		self.play_deadline.send_replace(deadline);
 	}
 }
 
@@ -273,6 +287,7 @@ impl SessionManager {
 			audio_stream_context: None,
 			stats_tx: StatsSender::new(256),
 			stop_watcher: None,
+			play_deadline: watch::Sender::new(None),
 			video_start: None,
 			audio_start: None,
 			session_client: None,
@@ -320,13 +335,16 @@ impl SessionManager {
 	/// Set the video and audio stream contexts after receiving RTSP ANNOUNCE.
 	pub async fn set_stream_context(
 		&self,
-		video_stream_context: VideoStreamContext,
+		mut video_stream_context: VideoStreamContext,
 		audio_stream_context: AudioStreamContext,
 	) -> Result<(), ()> {
 		let mut guard = self.inner.lock().await;
 		match guard.session.as_mut() {
-			Some(SessionState::Launched(_)) => {
+			Some(SessionState::Launched(launched)) => {
 				tracing::debug!("Stream contexts received via RTSP ANNOUNCE.");
+				// The compositor renders at the size of `/launch`. A client that resumes the
+				// session can ask for another one, which the encoder must not expect.
+				(video_stream_context.width, video_stream_context.height) = launched.context().resolution;
 				guard.video_stream_context = Some(video_stream_context);
 				guard.audio_stream_context = Some(audio_stream_context);
 				Ok(())
@@ -497,6 +515,7 @@ impl SessionManager {
 			Ok(launched) => {
 				let mut guard = self.inner.lock().await;
 				guard.session = Some(SessionState::Launched(launched));
+				guard.wait_for_play();
 				tracing::info!("Session launched successfully, waiting for RTSP ANNOUNCE.");
 				Ok(())
 			},
@@ -514,63 +533,62 @@ impl SessionManager {
 	/// Returns `Ok(())` only after all three streams (video, audio, control) are
 	/// successfully constructed. Returns `Err(())` if any stream fails to initialize.
 	pub async fn start_session(&self) -> Result<(), ()> {
-		let (launched, video_stream_context, audio_stream_context, stop) = {
-			let mut guard = self.inner.lock().await;
-			let video_stream_context = guard.video_stream_context.take();
-			let audio_stream_context = guard.audio_stream_context.take();
-			match guard.session.take() {
-				Some(SessionState::Launched(launched)) => {
-					(launched, video_stream_context, audio_stream_context, guard.stop.clone())
-				},
-				Some(SessionState::Initialized(session)) => {
-					guard.session = Some(SessionState::Initialized(session));
-					guard.session_started = Some(SystemTime::now());
-					tracing::warn!("StartSession rejected: session not yet launched");
-					return Err(());
-				},
-				Some(SessionState::Active(mut active)) => {
-					let result = if let Some(keys_tx) = guard.keys_tx.as_ref() {
-						if let Some(keys) = active.resume.take_announced() {
-							keys_tx.send_replace(keys);
-							// A Moonlight client takes the session over from a browser.
-							active.attach_gamestream();
-							// The reconnecting client is a fresh Moonlight session that expects
-							// frame numbers to start at 1, so reset the video frame counters and
-							// force an IDR; otherwise it sees the running counter as a huge frame
-							// gap and reports a poor connection. The reset fires on the client's
-							// first video PING, once its new address is known.
-							active.reset_video_stream();
-							tracing::info!(
-								"Resuming active session: applying resume keys and resetting video frame counter."
-							);
-							Ok(())
-						} else {
-							tracing::warn!("StartSession rejected: no announced resume for active session");
-							Err(())
-						}
+		let mut guard = self.inner.lock().await;
+		if guard.stop.is_shutdown_triggered() {
+			tracing::warn!("StartSession rejected: session is shutting down");
+			return Err(());
+		}
+		let launched = match guard.session.take() {
+			Some(SessionState::Launched(launched)) => launched,
+			Some(SessionState::Initialized(session)) => {
+				guard.session = Some(SessionState::Initialized(session));
+				guard.session_started = Some(SystemTime::now());
+				tracing::warn!("StartSession rejected: session not yet launched");
+				return Err(());
+			},
+			Some(SessionState::Active(mut active)) => {
+				let result = if let Some(keys_tx) = guard.keys_tx.as_ref() {
+					if let Some(keys) = active.resume.take_announced() {
+						keys_tx.send_replace(keys);
+						// A Moonlight client takes the session over from a browser.
+						active.attach_gamestream();
+						// The reconnecting client is a fresh Moonlight session that expects
+						// frame numbers to start at 1, so reset the video frame counters and
+						// force an IDR; otherwise it sees the running counter as a huge frame
+						// gap and reports a poor connection. The reset fires on the client's
+						// first video PING, once its new address is known.
+						active.reset_video_stream();
+						tracing::info!(
+							"Resuming active session: applying resume keys and resetting video frame counter."
+						);
+						Ok(())
 					} else {
-						tracing::warn!("Active streaming session has no key sender; rejecting PLAY.");
+						tracing::warn!("StartSession rejected: no announced resume for active session");
 						Err(())
-					};
-					guard.session = Some(SessionState::Active(active));
-					return result;
-				},
-				None => {
-					tracing::warn!("StartSession rejected: no active session");
-					return Err(());
-				},
-			}
+					}
+				} else {
+					tracing::warn!("Active streaming session has no key sender; rejecting PLAY.");
+					Err(())
+				};
+				guard.session = Some(SessionState::Active(active));
+				return result;
+			},
+			None => {
+				tracing::warn!("StartSession rejected: no active session");
+				return Err(());
+			},
+		};
+		let (Some(video_stream_context), Some(audio_stream_context)) =
+			(guard.video_stream_context.take(), guard.audio_stream_context.take())
+		else {
+			tracing::error!("StartSession rejected: no stream contexts, PLAY came before ANNOUNCE");
+			guard.session = Some(SessionState::Launched(launched));
+			return Err(());
 		};
 
-		let video_stream_context = video_stream_context.ok_or_else(|| {
-			tracing::error!("VideoStreamContext not set");
-		})?;
-		let audio_stream_context = audio_stream_context.ok_or_else(|| {
-			tracing::error!("AudioStreamContext not set");
-		})?;
-
 		tracing::info!("Starting session streams.");
-		let mut guard = self.inner.lock().await;
+		guard.play_deadline.send_replace(None);
+		let stop = guard.stop.clone();
 		let video_config = guard.video_config.clone();
 		let stream_timeout = guard.stream_timeout;
 		match launched
@@ -750,17 +768,24 @@ impl SessionManager {
 			return Err(());
 		}
 
-		let Some(SessionState::Active(active)) = inner.session.as_mut() else {
-			tracing::warn!("No active streaming session to resume.");
+		let Some(keys_tx) = &inner.keys_tx else {
+			tracing::warn!("No session to resume.");
 			return Err(());
 		};
 
-		if inner.keys_tx.is_none() {
-			tracing::warn!("Active streaming session has no key sender; rejecting resume.");
-			return Err(());
+		match inner.session.as_mut() {
+			Some(SessionState::Active(active)) => active.resume.stage(keys),
+			Some(SessionState::Launched(_)) => {
+				// The client that launched the session went away before it started the streams, so
+				// no stream uses the keys yet.
+				keys_tx.send_replace(keys);
+				inner.wait_for_play();
+			},
+			_ => {
+				tracing::warn!("The session is not launched yet; rejecting resume.");
+				return Err(());
+			},
 		}
-
-		active.resume.stage(keys);
 		Ok(())
 	}
 }
@@ -783,6 +808,7 @@ fn spawn_session_watchdog(inner: &Arc<Mutex<SessionManagerInner>>, guard: &mut S
 		.delay_shutdown_token()
 		.inspect_err(|e| tracing::warn!("Failed to delay shutdown for the session: {e:?}"))
 		.ok();
+	let play_deadline = guard.play_deadline.subscribe();
 	let handle = tokio::spawn(async move {
 		tokio::select! {
 			reason = stop.wait_shutdown_triggered() => {
@@ -795,6 +821,9 @@ fn spawn_session_watchdog(inner: &Arc<Mutex<SessionManagerInner>>, guard: &mut S
 			_ = shutdown.wait_shutdown_triggered() => {
 				tracing::debug!("Global shutdown triggered, stopping active session.");
 				let _ = stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown);
+			},
+			() = stop_without_client(&inner, &stop, play_deadline) => {
+				tracing::warn!("No client started the streams in time, stopping the session.");
 			},
 		}
 
@@ -819,6 +848,28 @@ fn spawn_session_watchdog(inner: &Arc<Mutex<SessionManagerInner>>, guard: &mut S
 		drop(delay);
 	});
 	guard.stop_watcher = Some(handle);
+}
+
+/// Trigger `stop` when the session's play deadline passes.
+async fn stop_without_client(
+	inner: &Mutex<SessionManagerInner>,
+	stop: &ShutdownManager<SessionShutdownReason>,
+	mut play_deadline: watch::Receiver<Option<Instant>>,
+) {
+	loop {
+		let deadline = *play_deadline.borrow_and_update();
+		tokio::select! {
+			Ok(()) = play_deadline.changed() => {},
+			() = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => {
+				// PLAY or a resume can have come first. Both change the deadline under the lock.
+				let guard = inner.lock().await;
+				if *guard.play_deadline.borrow() == deadline {
+					let _ = stop.trigger_shutdown(SessionShutdownReason::NoClient);
+					return;
+				}
+			},
+		}
+	}
 }
 
 /// Wait for the session to shut down within the given timeout.
