@@ -1,4 +1,8 @@
-use quinn_udp::{Transmit, UdpSockRef, UdpSocketState};
+use std::io::IoSlice;
+use std::mem::offset_of;
+
+use quinn_udp::{UdpSockRef, UdpSocketState};
+use socket2::{MsgHdr, SockAddr, SockRef};
 use tokio::net::UdpSocket;
 
 use super::pacer::Pacer;
@@ -18,6 +22,23 @@ fn gso_segments_per_send(max_gso_segments: usize, shard_size: usize) -> usize {
 	max_gso_segments
 		.min(MAX_UDP_PAYLOAD.checked_div(shard_size).unwrap_or(0))
 		.max(1)
+}
+
+const SEGMENT_SIZE_MESSAGE_LEN: usize = unsafe { libc::CMSG_LEN(size_of::<u16>() as u32) } as usize;
+const SEGMENT_SIZE_MESSAGE_SPACE: usize = unsafe { libc::CMSG_SPACE(size_of::<u16>() as u32) } as usize;
+
+/// The control message that makes the kernel split a datagram into packets of `segment_size` bytes.
+fn segment_size_message(segment_size: u16) -> [u8; SEGMENT_SIZE_MESSAGE_SPACE] {
+	let mut message = [0; SEGMENT_SIZE_MESSAGE_SPACE];
+	let mut write = |offset: usize, bytes: &[u8]| message[offset..offset + bytes.len()].copy_from_slice(bytes);
+	write(
+		offset_of!(libc::cmsghdr, cmsg_len),
+		&SEGMENT_SIZE_MESSAGE_LEN.to_ne_bytes(),
+	);
+	write(offset_of!(libc::cmsghdr, cmsg_level), &libc::SOL_UDP.to_ne_bytes());
+	write(offset_of!(libc::cmsghdr, cmsg_type), &libc::UDP_SEGMENT.to_ne_bytes());
+	write(size_of::<libc::cmsghdr>(), &segment_size.to_ne_bytes());
+	message
 }
 
 /// Shards sent at once when pacing. More would overflow small buffers on the way to the client,
@@ -41,14 +62,17 @@ fn usable_send_buffer(reported: usize) -> usize {
 
 /// UDP socket for the video stream, with Generic Segmentation Offload.
 ///
-/// Wraps a `tokio::net::UdpSocket` and quinn-udp's `UdpSocketState` so shard
-/// batches can be sent as GSO super-packets sized to the kernel's segment-count
+/// Shard batches are sent as GSO super-packets sized to the kernel's segment-count
 /// and datagram-size caps. Batches exceeding a cap are split into chunks; chunks
 /// the kernel rejects fall back to per-shard sends. Without GSO support, the
 /// socket sends everything per-shard.
+///
+/// quinn-udp prepares the socket, but doesn't send on it: it gives every packet a
+/// traffic class of its own, which replaces the one from [`Self::set_tos_v4`].
 pub(crate) struct UdpGsoSocket {
 	socket: UdpSocket,
-	udp_state: UdpSocketState,
+	/// The most shards one send may hold; 1 without GSO support.
+	max_gso_segments: usize,
 	pacer: Option<Pacer>,
 }
 
@@ -60,14 +84,15 @@ impl UdpGsoSocket {
 			.map_err(|e| tracing::error!("Failed to bind to UDP socket: {e}"))?;
 		let udp_state = UdpSocketState::new(UdpSockRef::from(&socket))
 			.map_err(|e| tracing::error!("Failed to initialize UDP socket state: {e}"))?;
-		if udp_state.max_gso_segments() > 1 {
-			tracing::debug!("GSO enabled, max segments: {}", udp_state.max_gso_segments());
+		let max_gso_segments = udp_state.max_gso_segments();
+		if max_gso_segments > 1 {
+			tracing::debug!("GSO enabled, max segments: {max_gso_segments}");
 		} else {
 			tracing::debug!("GSO not available, using per-shard sends");
 		}
 		Ok(Self {
 			socket,
-			udp_state,
+			max_gso_segments,
 			pacer: None,
 		})
 	}
@@ -88,7 +113,7 @@ impl UdpGsoSocket {
 	/// Best effort: a buffer the host already made larger is kept, and the
 	/// kernel caps the request at `net.core.wmem_max`. Logs what it grants.
 	pub fn grow_send_buffer(&self, size: usize) {
-		let socket = socket2::SockRef::from(&self.socket);
+		let socket = SockRef::from(&self.socket);
 		let current = match socket.send_buffer_size() {
 			Ok(reported) => usable_send_buffer(reported),
 			Err(e) => {
@@ -108,7 +133,7 @@ impl UdpGsoSocket {
 	/// Best effort: the kernel caps the request at `net.core.wmem_max`. Logs what
 	/// it grants.
 	pub fn set_send_buffer(&self, size: usize) {
-		let socket = socket2::SockRef::from(&self.socket);
+		let socket = SockRef::from(&self.socket);
 		if let Err(e) = socket.set_send_buffer_size(size) {
 			tracing::warn!("Failed to set video socket send buffer size: {e}");
 			return;
@@ -162,52 +187,59 @@ impl UdpGsoSocket {
 		failed_chunks
 	}
 
-	/// Send a contiguous buffer of equal-sized shards as fast as possible.
-	///
-	/// GSO availability is re-checked on every call: quinn-udp disables it at
-	/// runtime if the kernel or NIC rejects a segmented send.
-	async fn send_burst(&self, bytes: &[u8], shard_size: usize, addr: std::net::SocketAddr) -> u32 {
-		if self.udp_state.max_gso_segments() > 1 {
-			self.send_burst_gso(bytes, shard_size, addr).await
-		} else {
-			self.send_shards(bytes, shard_size, addr).await;
-			0
-		}
-	}
-
-	/// Send a burst as GSO chunks sized to the kernel's segment and datagram
-	/// caps; a frame's batch routinely exceeds both. Uses `try_send` because
-	/// `send` masks every error except `WouldBlock` as success, silently
-	/// discarding the batch.
-	async fn send_burst_gso(&self, bytes: &[u8], shard_size: usize, addr: std::net::SocketAddr) -> u32 {
-		let segments_per_send = gso_segments_per_send(self.udp_state.max_gso_segments(), shard_size);
-
+	/// Send a contiguous buffer of equal-sized shards as fast as possible, as GSO chunks
+	/// sized to the kernel's segment and datagram caps; a frame's batch routinely exceeds both.
+	async fn send_burst(&mut self, bytes: &[u8], shard_size: usize, addr: std::net::SocketAddr) -> u32 {
 		let mut failed_chunks = 0u32;
-		for chunk in bytes.chunks(segments_per_send * shard_size) {
-			let transmit = Transmit {
-				destination: addr,
-				ecn: None,
-				contents: chunk,
-				segment_size: Some(shard_size),
-				src_ip: None,
-			};
-			// Use Tokio's readiness-aware raw-I/O wrapper: a GSO send can
-			// return WouldBlock when the socket buffer is full, and async_io
-			// clears stale writable readiness before waiting again. Simply
-			// awaiting writable() after a raw try_send would spin on that flag.
-			let result = self
-				.socket
-				.async_io(tokio::io::Interest::WRITABLE, || {
-					self.udp_state.try_send(UdpSockRef::from(&self.socket), &transmit)
-				})
-				.await;
-			if let Err(e) = result {
+		let mut rest = bytes;
+		while !rest.is_empty() {
+			let chunk_size = gso_segments_per_send(self.max_gso_segments, shard_size) * shard_size;
+			let (chunk, unsent) = rest.split_at(chunk_size.min(rest.len()));
+			rest = unsent;
+			// Some network drivers reject GSO for a single packet.
+			if chunk.len() <= shard_size {
+				self.send_shards(chunk, shard_size, addr).await;
+			} else if let Err(e) = self.send_segments(chunk, shard_size, addr).await {
 				failed_chunks += 1;
 				tracing::debug!("GSO send failed ({e}), falling back to per-shard sends for this chunk");
+				self.remember_gso_rejection(&e);
 				self.send_shards(chunk, shard_size, addr).await;
 			}
 		}
 		failed_chunks
+	}
+
+	/// Send `chunk` as one datagram that the kernel, or the network card, splits into shards.
+	async fn send_segments(&self, chunk: &[u8], shard_size: usize, addr: std::net::SocketAddr) -> std::io::Result<()> {
+		let addr = SockAddr::from(addr);
+		let control = segment_size_message(shard_size as u16);
+		// Use Tokio's readiness-aware raw-I/O wrapper: a GSO send can
+		// return WouldBlock when the socket buffer is full, and async_io
+		// clears stale writable readiness before waiting again. Simply
+		// awaiting writable() after a raw sendmsg would spin on that flag.
+		self.socket
+			.async_io(tokio::io::Interest::WRITABLE, || {
+				let buffers = [IoSlice::new(chunk)];
+				let message = MsgHdr::new()
+					.with_addr(&addr)
+					.with_buffers(&buffers)
+					.with_control(&control);
+				loop {
+					match SockRef::from(&self.socket).sendmsg(&message, 0) {
+						Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+						result => return result.map(|_| ()),
+					}
+				}
+			})
+			.await
+	}
+
+	/// Stop using GSO if `error` is how the kernel reports that a network card can't do it.
+	fn remember_gso_rejection(&mut self, error: &std::io::Error) {
+		if matches!(error.raw_os_error(), Some(libc::EIO | libc::EINVAL)) && self.max_gso_segments > 1 {
+			tracing::info!("Sending video packets one by one from now on: segmentation offload failed with {error}");
+			self.max_gso_segments = 1;
+		}
 	}
 
 	/// Send a contiguous buffer of equal-sized shards as individual UDP packets.
@@ -222,13 +254,16 @@ impl UdpGsoSocket {
 
 #[cfg(test)]
 mod tests {
+	use std::mem::MaybeUninit;
 	use std::time::{Duration, Instant};
+
+	use socket2::{MaybeUninitSlice, MsgHdrMut};
 
 	use super::super::shard_batch::ShardBuf;
 	use super::*;
 
 	fn usable_send_buffer_size(socket: &UdpGsoSocket) -> usize {
-		usable_send_buffer(socket2::SockRef::from(&socket.socket).send_buffer_size().unwrap())
+		usable_send_buffer(SockRef::from(&socket.socket).send_buffer_size().unwrap())
 	}
 
 	#[tokio::test]
@@ -304,6 +339,115 @@ mod tests {
 	#[tokio::test]
 	async fn unpaced_batch_arrives_complete() {
 		let mut socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
+		assert_eq!(send_shards_to_self(&mut socket, 50, 1000).await.len(), 50);
+	}
+
+	/// Receive `total` bytes, and return the traffic class of each datagram they came in.
+	async fn receive_traffic_classes(receiver: &UdpSocket, total: usize) -> Vec<u8> {
+		let mut classes = Vec::new();
+		let mut received = 0;
+		while received < total {
+			let mut data = vec![MaybeUninit::uninit(); MAX_UDP_PAYLOAD];
+			let mut control = [MaybeUninit::new(0u8); 64];
+			received += receiver
+				.async_io(tokio::io::Interest::READABLE, || {
+					let mut buffers = [MaybeUninitSlice::new(&mut data)];
+					let mut message = MsgHdrMut::new().with_buffers(&mut buffers).with_control(&mut control);
+					SockRef::from(receiver).recvmsg(&mut message, 0)
+				})
+				.await
+				.unwrap();
+			// The only control message asked for is the traffic class.
+			classes.push(unsafe { control[size_of::<libc::cmsghdr>()].assume_init() });
+		}
+		classes
+	}
+
+	/// Send `count` shards from `socket`, and return the traffic classes they arrive with.
+	async fn traffic_classes(socket: &mut UdpGsoSocket, count: usize) -> Vec<u8> {
+		let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		SockRef::from(&receiver).set_recv_tos_v4(true).unwrap();
+		let address = receiver.local_addr().unwrap();
+		let batch = ShardBuf::new(count, 1000, 0).into_batch();
+		let (_, classes) = tokio::time::timeout(Duration::from_secs(5), async {
+			tokio::join!(
+				socket.send_batch(&batch, address),
+				receive_traffic_classes(&receiver, count * 1000)
+			)
+		})
+		.await
+		.expect("shards were lost");
+		classes
+	}
+
+	#[test]
+	fn segment_size_message_reads_back_as_the_kernel_reads_it() {
+		// The kernel's macros need the alignment of a header.
+		#[repr(align(8))]
+		struct Aligned([u8; SEGMENT_SIZE_MESSAGE_SPACE]);
+		let control = Aligned(segment_size_message(1404));
+		let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+		message.msg_control = control.0.as_ptr().cast_mut().cast();
+		message.msg_controllen = control.0.len() as _;
+
+		let (header, segment_size) = unsafe {
+			let header = libc::CMSG_FIRSTHDR(&message);
+			(*header, libc::CMSG_DATA(header).cast::<u16>().read_unaligned())
+		};
+		assert_eq!(header.cmsg_len, SEGMENT_SIZE_MESSAGE_LEN);
+		assert_eq!(
+			(header.cmsg_level, header.cmsg_type),
+			(libc::SOL_UDP, libc::UDP_SEGMENT)
+		);
+		assert_eq!(segment_size, 1404);
+	}
+
+	#[tokio::test]
+	async fn every_way_to_send_keeps_the_traffic_class() {
+		for class in [160, 0] {
+			for (max_gso_segments, paced) in [(64, false), (64, true), (1, false), (1, true)] {
+				let mut socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
+				if class != 0 {
+					socket.set_tos_v4(class).unwrap();
+				}
+				if paced {
+					socket.set_pacing(1_000_000_000).unwrap();
+				}
+				// A kernel without GSO sends the chunk as one datagram, which is marked the same way.
+				socket.max_gso_segments = max_gso_segments;
+				let classes = traffic_classes(&mut socket, 9).await;
+				assert!(
+					classes.iter().all(|&received| u32::from(received) == class),
+					"{class} arrived as {classes:?} with {max_gso_segments} segments, paced: {paced}"
+				);
+			}
+		}
+	}
+
+	#[tokio::test]
+	async fn gso_batch_arrives_complete_over_ipv6() {
+		let Ok(receiver) = UdpSocket::bind("[::1]:0").await else {
+			eprintln!("skipped: no IPv6 loopback");
+			return;
+		};
+		let mut socket = UdpGsoSocket::new("::1", 0).await.unwrap();
+		let batch = ShardBuf::new(50, 1000, 0).into_batch();
+		let failed = socket.send_batch(&batch, receiver.local_addr().unwrap()).await;
+		assert_eq!(failed, 0);
+		let received = receive_traffic_classes(&receiver, 50 * 1000);
+		tokio::time::timeout(Duration::from_secs(5), received)
+			.await
+			.expect("shards were lost");
+	}
+
+	#[tokio::test]
+	async fn rejected_gso_is_not_tried_again() {
+		let mut socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
+		socket.max_gso_segments = 64;
+		let batch = ShardBuf::new(200, 1000, 0).into_batch();
+		// The kernel answers a send to port 0 with EINVAL, as it does for GSO it can't do.
+		assert_eq!(socket.send_batch(&batch, "127.0.0.1:0".parse().unwrap()).await, 1);
+		assert_eq!(socket.max_gso_segments, 1);
 		assert_eq!(send_shards_to_self(&mut socket, 50, 1000).await.len(), 50);
 	}
 
