@@ -2,12 +2,12 @@ use aes_gcm::{
 	Aes128Gcm, Key, Nonce,
 	aead::{AeadInPlace, KeyInit},
 };
-use fec_rs::ReedSolomon;
-use std::collections::{HashMap, hash_map::Entry};
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::session::SessionKeysReceiver;
 
+use crate::session::stream::video::fec_encoders::{BlockSize, FecEncoders};
 use crate::session::stream::video::shard_batch::{ShardBatch, ShardBuf};
 
 /// Maximum allowed number of shards in the encoder (data + parity).
@@ -43,6 +43,24 @@ fn fec_parameters(data_shards: usize, percentage: u8, minimum: u32) -> (usize, u
 	let max_percentage = (max_parity * 100 / data_shards).min(u8::MAX as usize);
 	let percentage = (percentage as usize).max(minimum_percentage).min(max_percentage);
 	((data_shards * percentage).div_ceil(100), percentage)
+}
+
+/// Every block size that can carry parity. Frames that need more than four blocks have larger blocks
+/// with less parity.
+fn block_sizes(fec_percentage: u8, minimum_fec_packets: u32) -> Vec<BlockSize> {
+	(1..MAX_SHARDS)
+		.map(|data_shards| {
+			let (parity_shards, _) = fec_parameters(data_shards, fec_percentage, minimum_fec_packets);
+			(data_shards, parity_shards)
+		})
+		.filter(|&(_, parity_shards)| parity_shards > 0)
+		.collect()
+}
+
+/// Build the FEC encoders that a stream can need, so that its frames don't have to. Starts with the
+/// small blocks, which are quick to build and which most frames use.
+pub(crate) fn warm_up_fec_encoders(fec_percentage: u8, minimum_fec_packets: u32) {
+	FecEncoders::shared().warm_up_in_background(block_sizes(fec_percentage, minimum_fec_packets));
 }
 
 #[repr(u8)]
@@ -141,7 +159,7 @@ fn copy_header_and_data(
 }
 
 pub(crate) struct Packetizer {
-	fec_encoders: HashMap<(usize, usize), ReedSolomon>,
+	fec_encoders: Arc<FecEncoders>,
 	/// Watch channel for encryption keys — read eagerly per `packetize()` call.
 	keys_rx: SessionKeysReceiver,
 	/// Whether video encryption is enabled by the client.
@@ -157,7 +175,7 @@ pub(crate) struct Packetizer {
 impl Packetizer {
 	pub fn new(encrypt: bool, keys_rx: SessionKeysReceiver) -> Self {
 		Self {
-			fec_encoders: HashMap::new(),
+			fec_encoders: FecEncoders::shared(),
 			keys_rx,
 			encrypt,
 			cipher: None,
@@ -189,21 +207,6 @@ impl Packetizer {
 		self.cipher = Some(Aes128Gcm::new(key));
 		self.gcm_iv_counter = 0;
 		tracing::debug!("Video encryption cipher updated for key_id={}", self.last_key_id);
-	}
-
-	/// Pre-create FEC encoders for all possible block sizes to avoid
-	/// expensive ReedSolomon matrix construction during frame processing.
-	/// Frames that need more than four blocks have larger blocks with less
-	/// parity, so every size that can carry parity is covered.
-	pub fn warm_up(&mut self, fec_percentage: u8, minimum_fec_packets: u32) {
-		for nr_data_shards in 1..MAX_SHARDS {
-			let (nr_parity_shards, _) = fec_parameters(nr_data_shards, fec_percentage, minimum_fec_packets);
-			if nr_parity_shards > 0 {
-				let _ = self.get_fec_encoder(nr_data_shards, nr_parity_shards);
-			}
-		}
-
-		tracing::debug!("FEC encoder cache warmed with {} entries.", self.fec_encoders.len());
 	}
 
 	/// Packetize an encoded frame into a batch of network-ready shards.
@@ -299,7 +302,8 @@ impl Packetizer {
 
 			let t_fec_encoder = Instant::now();
 			let encoder = if nr_parity_shards > 0 {
-				Some(self.get_fec_encoder(nr_data_shards, nr_parity_shards)?)
+				let encoder = self.fec_encoders.get((nr_data_shards, nr_parity_shards));
+				Some(encoder.map_err(|e| tracing::warn!("Couldn't create error correction encoder: {e}"))?)
 			} else {
 				None
 			};
@@ -441,25 +445,6 @@ impl Packetizer {
 
 		Ok(all_shards)
 	}
-
-	fn get_fec_encoder(&mut self, nr_data_shards: usize, nr_parity_shards: usize) -> Result<&mut ReedSolomon, ()> {
-		Ok(match self.fec_encoders.entry((nr_data_shards, nr_parity_shards)) {
-			Entry::Occupied(e) => {
-				tracing::trace!("Found a FEC encoder for this combination of shards.");
-				e.into_mut()
-			},
-			Entry::Vacant(e) => {
-				tracing::trace!("No FEC encoder for this combination of shards, creating a new one.");
-				let encoder = e.insert(
-					ReedSolomon::new(nr_data_shards, nr_parity_shards)
-						.map_err(|e| tracing::warn!("Couldn't create error correction encoder: {e}"))?,
-				);
-				tracing::trace!("Finished preparing FEC encoder.");
-
-				encoder
-			},
-		})
-	}
 }
 
 #[cfg(test)]
@@ -521,6 +506,27 @@ mod tests {
 				.collect();
 			assert!(sent[VIDEO_FRAME_HEADER_SIZE..] == data[..], "{shards} data packets");
 		}
+	}
+
+	#[test]
+	fn a_frame_builds_only_the_encoders_it_needs() {
+		let encoders = Arc::new(FecEncoders::default());
+		let packetize = |data: &[u8]| {
+			let mut packetizer = Packetizer {
+				fec_encoders: encoders.clone(),
+				..packetizer()
+			};
+			let batch = packetizer
+				.packetize(data, FrameType::Key, 80, 2, 20, 1, &mut 0, 0, 0)
+				.unwrap();
+			batch.as_bytes().to_vec()
+		};
+		let data = frame(60);
+		let before_warm_up = packetize(&data);
+		assert_eq!(encoders.sizes(), [(60, 12)]);
+
+		encoders.warm_up(&[(59, 12), (60, 12)]);
+		assert!(packetize(&data) == before_warm_up);
 	}
 
 	#[test]

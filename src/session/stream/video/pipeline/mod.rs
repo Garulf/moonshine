@@ -25,7 +25,7 @@ use crate::session::compositor::frame::{FrameColorSpace, HdrMetadata, HdrModeSta
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::StartWaiter;
 
-use crate::session::stream::video::packetizer::{FrameType, Packetizer};
+use crate::session::stream::video::packetizer::{FrameType, Packetizer, warm_up_fec_encoders};
 use crate::session::stream::video::shard_batch::ShardBatch;
 use crate::session::stream::video::{
 	EncodedFrame, FrameStats, RateControlMode, StatsSender, StreamInfo, VideoChromaSampling, VideoDynamicRange,
@@ -644,6 +644,8 @@ impl VideoPipeline {
 	) -> Result<Self, ()> {
 		tracing::debug!("Initializing video pipeline.");
 
+		warm_up_fec_encoders(config.fec_percentage, context.minimum_fec_packets);
+
 		let inner = VideoPipelineInner {
 			gpu,
 			config,
@@ -896,8 +898,7 @@ impl VideoPipelineInner {
 			return Err("The compositor was not launched".to_string());
 		};
 
-		let mut packetizer = Packetizer::new(ctx.encrypt_video, self.keys_rx.clone());
-		packetizer.warm_up(self.config.fec_percentage, ctx.minimum_fec_packets);
+		let packetizer = Packetizer::new(ctx.encrypt_video, self.keys_rx.clone());
 
 		// The encoder is asynchronous: each `submit()` returns a future that
 		// resolves with that frame's packet once the GPU finishes. We hand each

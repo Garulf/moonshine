@@ -12,6 +12,7 @@ use crate::session::compositor::frame::HdrModeState;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::{StartSignal, StartWaiter};
 
+mod fec_encoders;
 mod gso_socket;
 mod pacer;
 mod packetizer;
