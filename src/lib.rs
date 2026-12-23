@@ -1,6 +1,7 @@
 // TODO: Remove this when a proper error type is implemented for all functions that return `Result<(), ()>`.
 #![allow(clippy::result_unit_err)]
 
+pub(crate) mod accept;
 pub mod app_scanner;
 pub(crate) mod atomic_file;
 pub mod clients;

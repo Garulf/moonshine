@@ -11,6 +11,7 @@ use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 
 use crate::ShutdownReason;
+use crate::accept::accept_retrying;
 use crate::session::manager::SessionManager;
 use crate::session::stream::audio::ALL_AUDIO_CONFIGS;
 use crate::session::stream::audio::AudioChannels;
@@ -118,10 +119,7 @@ impl RtspServer {
 							tracing::debug!("RTSP server listening on {}", socket_addr);
 
 							loop {
-								let (connection, address) = listener
-									.accept()
-									.await
-									.map_err(|e| tracing::error!("Failed to accept connection: {}", e))?;
+								let (connection, address) = accept_retrying("RTSP", || listener.accept()).await;
 								tracing::trace!("Accepted connection from {}", address);
 
 								tokio::spawn({
