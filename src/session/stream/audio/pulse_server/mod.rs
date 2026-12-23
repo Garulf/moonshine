@@ -716,8 +716,6 @@ impl PulseServer {
 	}
 
 	fn clock_tick(&mut self) -> Result<(), Error> {
-		let mut done_draining = Vec::new();
-
 		let capture_ts = self.epoch.elapsed().as_millis() as u64;
 		let num_frames = self.server_state.sink_spec.sample_rate / self.server_state.clock_rate_hz;
 		let encode_len = num_frames * self.server_state.sink_spec.channels as u32;
@@ -746,13 +744,15 @@ impl PulseServer {
 		};
 
 		for client in self.clients.values_mut() {
-			done_draining.clear();
 			for (id, stream) in client.playback_streams.iter_mut() {
 				// ── Drain phase ─────────────────────────────────────────────────────
 				// Only Playing and Draining streams consume audio data each tick.
 				// Prebuffering and Corked streams do not drain.
 				if matches!(stream.state, StreamState::Playing | StreamState::Draining(_)) {
 					let buffer_len = stream.buffer.len_bytes();
+					if matches!(stream.state, StreamState::Draining(_)) {
+						stream.buffer.pad_with_silence(num_frames as usize);
+					}
 
 					let drained = if stream.muted {
 						stream.buffer.drain_and_mix(
@@ -795,10 +795,14 @@ impl PulseServer {
 						stream.read_offset += read_len as u64;
 						stream.played_bytes += read_len as u64;
 						stream.missing += read_len as i64;
+					}
 
-						if matches!(stream.state, StreamState::Draining(_)) && stream.buffer.is_empty() {
-							done_draining.push(*id);
-						}
+					// The stream stays open: the client deletes it, or plays on.
+					if let StreamState::Draining(drain_seq) = stream.state
+						&& stream.buffer.is_empty()
+					{
+						pulse::write_ack_message(&mut ClientWriter(&mut client.outgoing), drain_seq)?;
+						stream.state = StreamState::Prebuffering(stream.buffer_attr.pre_buffering as u64);
 					}
 				}
 
@@ -823,14 +827,6 @@ impl PulseServer {
 							client.protocol_version,
 						)?;
 					}
-				}
-			}
-
-			for id in done_draining.iter() {
-				let stream = client.playback_streams.remove(id).unwrap();
-				client.log_stream_closed(*id, &stream, "drained");
-				if let StreamState::Draining(drain_seq) = stream.state {
-					pulse::write_ack_message(&mut ClientWriter(&mut client.outgoing), drain_seq)?;
 				}
 			}
 		}
@@ -923,6 +919,9 @@ mod tests {
 		_recycled: crossbeam_channel::Sender<AudioFrame>,
 	}
 
+	const FRAME_SIZE: usize = 4;
+	const TICK_BYTES: usize = 240 * FRAME_SIZE;
+
 	impl TestServer {
 		fn new() -> Self {
 			let dir = tempfile::tempdir().unwrap();
@@ -944,6 +943,110 @@ mod tests {
 				_recycled,
 			}
 		}
+
+		fn command(&mut self, seq: u32, command: pulse::Command) {
+			let client = self.server.clients.get_mut(&CLIENT).unwrap();
+			commands::handle_command(client, &mut self.server.server_state, seq, command).unwrap();
+			self.server.flush_client(CLIENT);
+		}
+
+		/// Open a 48 kHz stereo stream of 16-bit samples, which gets channel 0.
+		fn create_stream(&mut self, buffer_attr: pulse::stream::BufferAttr, start_corked: bool) {
+			let params = pulse::PlaybackStreamParams {
+				sample_spec: pulse::SampleSpec {
+					format: pulse::SampleFormat::S16Le,
+					channels: 2,
+					sample_rate: 48000,
+				},
+				channel_map: pulse::ChannelMap::stereo(),
+				buffer_attr,
+				flags: pulse::stream::StreamFlags {
+					start_corked,
+					..Default::default()
+				},
+				..Default::default()
+			};
+			self.command(1, pulse::Command::CreatePlaybackStream(params));
+		}
+
+		fn write(&mut self, length: usize) {
+			let client = self.server.clients.get_mut(&CLIENT).unwrap();
+			let desc = pulse::Descriptor {
+				length: length as u32,
+				channel: 0,
+				offset: 0,
+				flags: Default::default(),
+			};
+			commands::handle_stream_write(client, desc, &vec![0x40; length]).unwrap();
+		}
+
+		fn stream(&self) -> &PlaybackStream {
+			&self.server.clients[&CLIENT].playback_streams[&0]
+		}
+
+		/// Run one clock tick. Returns whether it played anything.
+		fn tick(&mut self) -> bool {
+			self.server.run_ticks(1).unwrap();
+			self.frames.try_iter().any(|frame| frame.buf.iter().any(|&s| s != 0.0))
+		}
+
+		/// The messages that the server sent since the last call.
+		fn messages(&mut self) -> Vec<(u32, pulse::Command)> {
+			self.peer.set_nonblocking(true).unwrap();
+			let mut bytes = Vec::new();
+			let _ = self.peer.read_to_end(&mut bytes);
+			let mut messages = Vec::new();
+			let mut rest = &bytes[..];
+			while !rest.is_empty() {
+				let desc = pulse::read_descriptor(&mut rest).unwrap();
+				let (mut payload, after) = rest.split_at(desc.length as usize);
+				messages.push(pulse::Command::read_tag_prefixed(&mut payload, pulse::MAX_VERSION).unwrap());
+				rest = after;
+			}
+			messages
+		}
+
+		fn acknowledged(&mut self, seq: u32) -> bool {
+			self.messages().contains(&(seq, pulse::Command::Reply))
+		}
+	}
+
+	fn default_buffer_attr() -> pulse::stream::BufferAttr {
+		pulse::stream::BufferAttr {
+			max_length: u32::MAX,
+			target_length: u32::MAX,
+			pre_buffering: u32::MAX,
+			minimum_request_length: u32::MAX,
+			fragment_size: u32::MAX,
+		}
+	}
+
+	#[test]
+	fn draining_plays_the_last_partial_tick_and_keeps_the_stream() {
+		let mut test = TestServer::new();
+		test.create_stream(default_buffer_attr(), false);
+		test.write(TICK_BYTES + 100 * FRAME_SIZE);
+		test.command(9, pulse::Command::DrainPlaybackStream(0));
+
+		assert!(test.tick());
+		assert!(!test.acknowledged(9), "a part of the stream is still queued");
+		assert!(test.tick(), "the last partial tick did not play");
+		assert!(test.acknowledged(9));
+		assert_eq!(test.stream().played_bytes as usize, TICK_BYTES + 100 * FRAME_SIZE);
+
+		// The client can play on.
+		let prebuffer = test.stream().buffer_attr.pre_buffering as usize;
+		test.write(prebuffer);
+		assert!(test.tick());
+	}
+
+	#[test]
+	fn draining_an_empty_stream_is_acknowledged() {
+		let mut test = TestServer::new();
+		test.create_stream(default_buffer_attr(), false);
+		test.command(9, pulse::Command::DrainPlaybackStream(0));
+		assert!(!test.tick());
+		assert!(test.acknowledged(9));
 	}
 
 	#[test]

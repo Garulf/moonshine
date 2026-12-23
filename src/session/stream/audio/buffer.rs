@@ -173,6 +173,27 @@ impl PlaybackBuffer {
 		true
 	}
 
+	/// Fills up what is queued with silence, so that the next tick of `num_frames` plays the end of
+	/// a stream that is shorter than a tick.
+	pub fn pad_with_silence(&mut self, num_frames: usize) {
+		let num_frames_required = match &self.convert {
+			RateConvert::Passthrough => num_frames,
+			RateConvert::Resample { resampler, .. } => resampler.input_frames_next(),
+		};
+		let silence = match self.stream_spec.format {
+			pulse::SampleFormat::U8 => 0x80,
+			_ => 0,
+		};
+		let num_frames_queued = self.len_frames();
+		let frame_size = self.stream_spec.channels as usize * self.stream_spec.format.bytes_per_sample();
+		let inner = &mut self.buffer_mut().inner;
+		// A client can leave half a frame behind.
+		inner.truncate(num_frames_queued * frame_size);
+		if num_frames_queued < num_frames_required {
+			inner.resize(num_frames_required * frame_size, silence);
+		}
+	}
+
 	/// Drops all queued audio, including what the resampler's filter still holds.
 	pub fn clear(&mut self) {
 		self.buffer_mut().inner.clear();
@@ -635,6 +656,33 @@ mod tests {
 		assert!(buf.drain_and_mix(240, &mut out, &[1.0; 6]));
 		for frame in out.as_chunks::<6>().0 {
 			assert_eq!(*frame, [0.5, 0.25, 0.0, 0.0, 0.0, 0.0]);
+		}
+	}
+
+	/// The end of a stream plays in full, followed by silence, whatever its format and rate.
+	#[test]
+	fn padding_completes_the_last_tick() {
+		use pulse::SampleFormat::{Float32Le, S16Le, U8};
+		for (format, rate, payload) in [
+			(S16Le, 48000, &[0x00, 0x40, 0x00, 0x40, 0xff][..]),
+			(U8, 48000, &[0xc0, 0xc0]),
+			(Float32Le, 44100, &[0, 0, 0, 0x3f, 0, 0, 0, 0x3f]),
+		] {
+			let mut buf = playback(
+				stream_spec(format, 2, rate),
+				pulse::ChannelMap::stereo(),
+				AudioChannels::Stereo,
+			);
+			buf.write(payload);
+			buf.pad_with_silence(240);
+
+			let mut out = vec![0.0f32; 240 * 2];
+			assert!(buf.drain_and_mix(240, &mut out, &[1.0, 1.0]), "{format:?} at {rate} Hz");
+			assert!(buf.is_empty());
+			if rate == 48000 {
+				assert_eq!(out[..2], [0.5, 0.5], "{format:?}");
+				assert!(out[2..].iter().all(|&s| s == 0.0), "{format:?}");
+			}
 		}
 	}
 
