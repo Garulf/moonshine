@@ -125,6 +125,17 @@ impl Default for ControlStreamConfig {
 /// Pause after a network error, so that one that stays doesn't keep a CPU core busy.
 const NETWORK_ERROR_PAUSE: Duration = Duration::from_millis(100);
 
+/// Shortest time before a lost message is repeated, in milliseconds. ENet waits longer when the
+/// connection's round trips take longer. Its default of 5 seconds leaves a gamepad rumbling for as
+/// long when the message to stop is lost.
+const RESEND_TIMEOUT_MS: u32 = 150;
+
+/// Time without an answer after which ENet gives up on a client, in milliseconds (its default).
+const PEER_TIMEOUT_MS: u32 = 30_000;
+
+/// ENet's retry limit (its default).
+const PEER_TIMEOUT_LIMIT: u32 = 32;
+
 const ENCRYPTION_TAG_LENGTH: usize = 16;
 // Sequence number + tag + control message id.
 const MINIMUM_ENCRYPTED_LENGTH: usize = 4 + ENCRYPTION_TAG_LENGTH + 4;
@@ -821,6 +832,9 @@ async fn run_control_loop(
 
 		match serviced {
 			Ok(Some(Event::Connect { peer_id, data })) => {
+				if let Some(peer) = host.peer_mut(peer_id) {
+					peer.set_timeout(PEER_TIMEOUT_LIMIT, RESEND_TIMEOUT_MS, PEER_TIMEOUT_MS);
+				}
 				let ids = context.keys_rx.borrow().ids;
 				tracing::debug!(
 					"Control connect with data {data} (this client's: {}).",
@@ -1022,7 +1036,7 @@ mod tests {
 				StartSignal::new(),
 				ControlStreamContext {
 					keys_rx,
-					hdr: false,
+					hdr: true,
 					capture_timing: false,
 					launch_curtain: Arc::new(launch_curtain::LaunchCurtain::new(false, Instant::now())),
 					display_luminance: None,
@@ -1121,6 +1135,33 @@ mod tests {
 		Host::bind("127.0.0.1:0".parse().unwrap(), config).unwrap()
 	}
 
+	/// Forward datagrams between a client and `host`, except those to the client that `pass`
+	/// refuses. Returns the address to connect to.
+	async fn relay(host: SocketAddr, mut pass: impl FnMut(&[u8]) -> bool + Send + 'static) -> SocketAddr {
+		let client_side = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		let host_side = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		host_side.connect(host).await.unwrap();
+		let address = client_side.local_addr().unwrap();
+		tokio::spawn(async move {
+			let mut client = None;
+			let (mut to_host, mut to_client) = ([0; 2048], [0; 2048]);
+			loop {
+				tokio::select! {
+					Ok((length, from)) = client_side.recv_from(&mut to_host) => {
+						client = Some(from);
+						let _ = host_side.send(&to_host[..length]).await;
+					},
+					Ok(length) = host_side.recv(&mut to_client) => {
+						if let Some(client) = client && pass(&to_client[..length]) {
+							let _ = client_side.send_to(&to_client[..length], client).await;
+						}
+					},
+				}
+			}
+		});
+		address
+	}
+
 	/// A control message as the client with `keys` sends it.
 	fn seal(keys: &SessionKeyData, sequence_number: u32, message: &[u8]) -> Vec<u8> {
 		let mut payload = message.to_vec();
@@ -1135,6 +1176,33 @@ mod tests {
 			payload,
 		}
 		.as_bytes()
+	}
+
+	/// Longer than ENet's own messages, shorter than an encrypted message.
+	const MESSAGE_DATAGRAM: usize = 40;
+
+	#[tokio::test]
+	async fn a_lost_message_is_repeated_soon() {
+		let stream = TestStream::start();
+		let lose_next = Arc::new(AtomicBool::new(false));
+		let address = relay(stream.address, {
+			let lose_next = lose_next.clone();
+			move |data| data.len() <= MESSAGE_DATAGRAM || !lose_next.swap(false, Ordering::Relaxed)
+		})
+		.await;
+		let mut client = stream.connect(address).await;
+		stream.ping(&mut client).await;
+
+		lose_next.store(true, Ordering::Relaxed);
+		let sent = Instant::now();
+		// The host answers the start of the streams with the HDR mode.
+		client.send(&[0x07, 0x03, 0x00, 0x00]);
+		client
+			.wait_for("the HDR mode", |event| matches!(event, Some(Event::Receive { .. })))
+			.await;
+		let took = sent.elapsed();
+		assert!(!lose_next.load(Ordering::Relaxed), "nothing was lost");
+		assert!(took < Duration::from_secs(5), "took {took:?}");
 	}
 
 	#[tokio::test]
