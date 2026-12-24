@@ -514,7 +514,7 @@ impl Webserver {
 			Route::Files => return Ok(self.serve_files(request, device).await),
 			Route::ServerInfo => self.server_info(local_address, mac_address, https, device).await,
 			Route::AppList => self.app_list().await,
-			Route::AppAsset => self.app_asset(params),
+			Route::AppAsset => self.app_asset(params).await,
 			Route::Pair => {
 				handle_pair_request(
 					request,
@@ -742,114 +742,16 @@ impl Webserver {
 		response
 	}
 
-	fn app_asset(&self, mut params: HashMap<String, String>) -> Response<Full<Bytes>> {
-		let application_id = match params.remove("appid") {
-			Some(application_id) => application_id,
-			None => {
-				let message = format!("Expected 'appasset' in launch request, got {:?}.", params.keys());
-				tracing::warn!("{message}");
-				return bad_request(message);
-			},
-		};
-		let application_id: i32 = match application_id.parse() {
-			Ok(application_id) => application_id,
-			Err(e) => {
-				let message = format!("Failed to parse application ID: {e}");
-				tracing::warn!("{message}");
-				return bad_request(message);
-			},
-		};
-
-		let application = match self.application_manager.find(application_id) {
-			Some(application) => application,
-			None => {
-				let message = format!("Couldn't find application with ID {}.", application_id - 1);
-				tracing::warn!("{message}");
-				return bad_request(message);
-			},
-		};
-
-		let hero = params.remove("AssetType").and_then(|kind| kind.parse().ok()) == Some(ASSET_HERO);
-		let picture = if hero {
-			application.store.as_ref().and_then(|store| store.hero.as_ref())
-		} else {
-			application.boxart.as_ref()
-		};
-		let boxart_path = match picture {
-			Some(boxart) => boxart,
-			None => {
-				let message = format!("No boxart defined for app '{}'.", application.title);
-				tracing::debug!("{message}");
-				return bad_request(message);
-			},
-		};
-		let boxart_path = boxart_path.to_string_lossy();
-		let boxart_path = match shellexpand::full(&boxart_path) {
-			Ok(boxart_path) => boxart_path,
-			Err(e) => {
-				let message = format!("Failed to expand boxart path: {e}");
-				tracing::warn!("{message}");
-				return bad_request(message);
-			},
-		};
-		let boxart_path = match PathBuf::from_str(&boxart_path) {
-			Ok(boxart_path) => boxart_path,
-			Err(e) => {
-				let message = format!("Failed to create boxart path: {e}");
-				tracing::warn!("{message}");
-				return bad_request(message);
-			},
-		};
-
-		let image_bytes = match std::fs::read(&boxart_path) {
-			Ok(bytes) => bytes,
-			Err(e) => {
-				let message = format!("Failed to read boxart at '{}': {e}", boxart_path.display());
-				tracing::warn!("{message}");
-				return bad_request(message);
-			},
-		};
-
-		// The wide picture goes as it is: only Nightjar asks for it.
-		if hero {
-			let kind = match image::guess_format(&image_bytes) {
-				Ok(ImageFormat::Png) => "image/png",
-				Ok(ImageFormat::Jpeg) => "image/jpeg",
-				_ => return bad_request("The picture is not a PNG or JPEG.".to_string()),
-			};
-			let mut response = Response::new(Full::new(Bytes::from(image_bytes)));
-			response
-				.headers_mut()
-				.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
-			return response;
-		}
-
-		let asset = match image::load_from_memory(&image_bytes) {
-			Ok(asset) => asset,
-			Err(e) => {
-				let message = format!("Failed to load boxart at '{}': {e}", boxart_path.display());
-				tracing::warn!("{message}");
-				return bad_request(message);
-			},
-		};
-
-		// Moonlight displays box art at a fixed 200x267 pixel area using stretch mode.
-		// Icons that don't match this ratio (e.g. square desktop icons) get distorted.
-		// Fit the image into a 600x801 canvas (same ratio as 200:267), preserving aspect ratio, centered.
-		let asset = fit_to_boxart(asset);
-
-		let mut buffer = std::io::Cursor::new(vec![]);
-		if let Err(e) = asset.write_to(&mut buffer, ImageFormat::Png) {
-			let message = format!("Failed to encode boxart: {e}");
-			tracing::warn!("{message}");
-			return bad_request(message);
-		}
-
-		let mut response = Response::new(Full::new(Bytes::from(buffer.into_inner())));
-		response
-			.headers_mut()
-			.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
-		response
+	/// The picture of an application, made on a blocking thread: a client asks for all of them at
+	/// once, and the runtime's threads also send the stream.
+	async fn app_asset(&self, params: HashMap<String, String>) -> Response<Full<Bytes>> {
+		let applications = self.application_manager.clone();
+		tokio::task::spawn_blocking(move || app_asset(&applications, params))
+			.await
+			.unwrap_or_else(|e| {
+				tracing::warn!("Failed to make a picture: {e}");
+				text_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to make the picture.")
+			})
 	}
 
 	async fn server_info(
@@ -1816,6 +1718,116 @@ const ASSET_HERO: u32 = 3;
 
 const BOXART_WIDTH: u32 = 600;
 const BOXART_HEIGHT: u32 = 801;
+
+fn app_asset(applications: &ApplicationManager, mut params: HashMap<String, String>) -> Response<Full<Bytes>> {
+	let application_id = match params.remove("appid") {
+		Some(application_id) => application_id,
+		None => {
+			let message = format!("Expected 'appasset' in launch request, got {:?}.", params.keys());
+			tracing::warn!("{message}");
+			return bad_request(message);
+		},
+	};
+	let application_id: i32 = match application_id.parse() {
+		Ok(application_id) => application_id,
+		Err(e) => {
+			let message = format!("Failed to parse application ID: {e}");
+			tracing::warn!("{message}");
+			return bad_request(message);
+		},
+	};
+
+	let application = match applications.find(application_id) {
+		Some(application) => application,
+		None => {
+			let message = format!("Couldn't find application with ID {}.", application_id - 1);
+			tracing::warn!("{message}");
+			return bad_request(message);
+		},
+	};
+
+	let hero = params.remove("AssetType").and_then(|kind| kind.parse().ok()) == Some(ASSET_HERO);
+	let picture = if hero {
+		application.store.as_ref().and_then(|store| store.hero.as_ref())
+	} else {
+		application.boxart.as_ref()
+	};
+	let boxart_path = match picture {
+		Some(boxart) => boxart,
+		None => {
+			let message = format!("No boxart defined for app '{}'.", application.title);
+			tracing::debug!("{message}");
+			return bad_request(message);
+		},
+	};
+	let boxart_path = boxart_path.to_string_lossy();
+	let boxart_path = match shellexpand::full(&boxart_path) {
+		Ok(boxart_path) => boxart_path,
+		Err(e) => {
+			let message = format!("Failed to expand boxart path: {e}");
+			tracing::warn!("{message}");
+			return bad_request(message);
+		},
+	};
+	let boxart_path = match PathBuf::from_str(&boxart_path) {
+		Ok(boxart_path) => boxart_path,
+		Err(e) => {
+			let message = format!("Failed to create boxart path: {e}");
+			tracing::warn!("{message}");
+			return bad_request(message);
+		},
+	};
+
+	let image_bytes = match std::fs::read(&boxart_path) {
+		Ok(bytes) => bytes,
+		Err(e) => {
+			let message = format!("Failed to read boxart at '{}': {e}", boxart_path.display());
+			tracing::warn!("{message}");
+			return bad_request(message);
+		},
+	};
+
+	// The wide picture goes as it is: only Nightjar asks for it.
+	if hero {
+		let kind = match image::guess_format(&image_bytes) {
+			Ok(ImageFormat::Png) => "image/png",
+			Ok(ImageFormat::Jpeg) => "image/jpeg",
+			_ => return bad_request("The picture is not a PNG or JPEG.".to_string()),
+		};
+		let mut response = Response::new(Full::new(Bytes::from(image_bytes)));
+		response
+			.headers_mut()
+			.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
+		return response;
+	}
+
+	let asset = match image::load_from_memory(&image_bytes) {
+		Ok(asset) => asset,
+		Err(e) => {
+			let message = format!("Failed to load boxart at '{}': {e}", boxart_path.display());
+			tracing::warn!("{message}");
+			return bad_request(message);
+		},
+	};
+
+	// Moonlight displays box art at a fixed 200x267 pixel area using stretch mode.
+	// Icons that don't match this ratio (e.g. square desktop icons) get distorted.
+	// Fit the image into a 600x801 canvas (same ratio as 200:267), preserving aspect ratio, centered.
+	let asset = fit_to_boxart(asset);
+
+	let mut buffer = std::io::Cursor::new(vec![]);
+	if let Err(e) = asset.write_to(&mut buffer, ImageFormat::Png) {
+		let message = format!("Failed to encode boxart: {e}");
+		tracing::warn!("{message}");
+		return bad_request(message);
+	}
+
+	let mut response = Response::new(Full::new(Bytes::from(buffer.into_inner())));
+	response
+		.headers_mut()
+		.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+	response
+}
 
 fn fit_to_boxart(asset: image::DynamicImage) -> image::DynamicImage {
 	let (w, h) = (asset.width(), asset.height());
