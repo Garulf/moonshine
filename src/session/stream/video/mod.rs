@@ -731,6 +731,16 @@ impl VideoStreamHandle {
 		answer
 	}
 
+	/// Remember the bitrate that a client asked for when it joined the running stream, in kb/s of
+	/// the launch's unit, until it starts.
+	pub fn set_joined_bitrate(&self, kbps: u32) {
+		self.live.set_joined_kbps(kbps);
+	}
+
+	pub fn take_joined_bitrate(&self) -> Option<u32> {
+		self.live.take_joined_kbps()
+	}
+
 	/// What the rate controller starts from.
 	pub fn rate_config(&self) -> rate_control::RateConfig {
 		self.rate_config
@@ -1314,26 +1324,43 @@ fn spawn_handle_video_packets(
 impl VideoStreamHandle {
 	/// A handle to a stream that nothing sends or encodes.
 	pub(crate) fn for_tests() -> Self {
-		Self {
+		Self::for_tests_at(0, 0, 0).0
+	}
+
+	/// The same for a client that launched with these settings, and what its encoder is told.
+	pub(crate) fn for_tests_at(
+		launch_kbps: u32,
+		fec_percent: u8,
+		audio_bitrate: usize,
+	) -> (Self, mpsc::UnboundedReceiver<rate::StreamChange>) {
+		let context = VideoStreamContext {
+			bitrate: video_bitrate_within(launch_kbps as usize * 1000, fec_percent, audio_bitrate),
+			launch_bitrate_kbps: launch_kbps,
+			audio_bitrate: Some(audio_bitrate),
+			..Default::default()
+		};
+		let (rate_tx, rate_rx) = mpsc::unbounded_channel();
+		let handle = Self {
 			start: StartSignal::new(),
 			idr_tx: broadcast::channel(1).0,
 			reference_tx: broadcast::channel(1).0,
 			resume_pending: Arc::default(),
 			sink: Arc::new(watch::channel(VideoSink::GameStream).0),
-			rate_tx: mpsc::unbounded_channel().0,
+			rate_tx,
 			send_log: Arc::new(congestion::SendLog::new()),
 			live: Arc::default(),
 			keep_awake: watch::channel(None).0,
 			rate_config: rate_control::RateConfig {
-				budget: VideoStreamContext::default().budget(0),
-				fec: rate_control::FecPolicy::Fixed(0),
+				budget: context.budget(fec_percent),
+				fec: rate_control::FecPolicy::Fixed(fec_percent),
 				adaptive: false,
 				audio_repeat_bps: None,
 			},
 			audio_repeats: Arc::default(),
 			http_bitrate: http_bitrate::HttpBitrate::new(),
 			guest_hdr_mode: None,
-		}
+		};
+		(handle, rate_rx)
 	}
 }
 

@@ -1,4 +1,5 @@
-//! What a client asks of its own stream: its bitrate and frame rate (0x553C and `GET /bitrate`),
+//! What a client asks of its own stream: its bitrate and frame rate (0x553C, 0x5A01 and
+//! `GET /bitrate`),
 //! its arrival and FEC reports, and the reports it wants back about the pictures and the link.
 //!
 //! The owner's device and every guest have their own, which drives their own encoder. The frame
@@ -6,7 +7,7 @@
 
 use std::time::Instant;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use super::FeedbackCommand;
 use crate::session::compositor::input::CompositorInput;
@@ -18,8 +19,12 @@ use crate::session::stream::video::http_bitrate::BitrateRequest;
 use crate::session::stream::video::link_notice::{self, LINK_NOTICE_MESSAGE, LinkNotices};
 use crate::session::stream::video::loss_pace::{FEC_STATUS_MESSAGE, LossPace};
 use crate::session::stream::video::pipeline_rates::{self, PIPELINE_RATES_MESSAGE, RateReports};
-use crate::session::stream::video::rate::{Outcome, RATE_CHANGE_MESSAGE, RateRequest, Reason, Status};
+use crate::session::stream::video::rate::{Outcome, RATE_CHANGE_MESSAGE, RateRequest, RateResult, Reason, Status};
 use crate::session::stream::video::rate_control::RateController;
+
+/// A new bitrate for the whole stream, in kb/s as a little-endian u32. Not part of GameStream;
+/// announced as `x-ow-video.liveBitrate` in the RTSP description.
+pub(crate) const SET_BITRATE_MESSAGE: u16 = 0x5a01;
 
 pub(crate) struct StreamRequests {
 	video: VideoStreamHandle,
@@ -74,6 +79,10 @@ impl StreamRequests {
 		let now = Instant::now();
 		let valid = match kind {
 			RATE_CHANGE_MESSAGE => self.change_rate(body),
+			SET_BITRATE_MESSAGE => body
+				.try_into()
+				.ok()
+				.map(|kbps| drop(self.set_bitrate(u32::from_le_bytes(kbps)))),
 			// The bitrate follows what the path takes.
 			TRANSPORT_FEEDBACK_MESSAGE => ArrivalReport::parse(body).map(|report| {
 				if let Some(plan) = self.rate.arrivals(&report, self.video.send_log(), now) {
@@ -154,6 +163,27 @@ impl StreamRequests {
 		Some(())
 	}
 
+	/// A client joined the running stream: it gets the bitrate it asked for in its ANNOUNCE. The
+	/// encoder still has the one of the client that launched the session.
+	pub(crate) fn use_joined_bitrate(&mut self) {
+		if let Some(kbps) = self.video.take_joined_bitrate()
+			&& kbps != self.rate.stream_kbps()
+		{
+			drop(self.set_bitrate(kbps));
+		}
+	}
+
+	/// Keep the whole stream within `kbps` from the next frame on.
+	fn set_bitrate(&mut self, kbps: u32) -> oneshot::Receiver<RateResult> {
+		let bitrate = self.rate.client_bitrate(kbps, Instant::now());
+		let request = RateRequest {
+			serial: 0,
+			bitrate_kbps: kbps,
+			fps_millihz: 0,
+		};
+		self.video.change_rate(request, Some(bitrate), self.rate.stream_kbps())
+	}
+
 	/// Take the bitrates asked for over HTTP, and show the stream's for `/serverinfo`.
 	pub(crate) fn poll_http(&mut self) {
 		while let Some(request) = self
@@ -162,15 +192,7 @@ impl StreamRequests {
 			.and_then(|requests| requests.try_recv().ok())
 		{
 			tracing::debug!("Client asks for {} kb/s over HTTP.", request.kbps);
-			let bitrate = self.rate.client_bitrate(request.kbps, Instant::now());
-			let rate_request = RateRequest {
-				serial: 0,
-				bitrate_kbps: request.kbps,
-				fps_millihz: 0,
-			};
-			let answer = self
-				.video
-				.change_rate(rate_request, Some(bitrate), self.rate.stream_kbps());
+			let answer = self.set_bitrate(request.kbps);
 			tokio::spawn(async move {
 				if let Ok(result) = answer.await {
 					let _ = request.reply.send(result.bitrate_kbps);
@@ -200,5 +222,60 @@ impl StreamRequests {
 		for (kind, body) in [notice, rates, timing].into_iter().flatten() {
 			let _ = self.feedback_tx.try_send(FeedbackCommand::Extension { kind, body });
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::session::stream::video::rate::StreamChange;
+
+	/// The requests of a client that launched at 40 Mb/s with 40% FEC, and what its encoder is told.
+	fn requests() -> (StreamRequests, mpsc::UnboundedReceiver<StreamChange>) {
+		let (video, changes) = VideoStreamHandle::for_tests_at(40_000, 40, 96_000);
+		(StreamRequests::new(video, mpsc::channel(1).0, None), changes)
+	}
+
+	/// The encoder's next bitrate, in bits per second.
+	fn next_bitrate(changes: &mut mpsc::UnboundedReceiver<StreamChange>) -> Option<u32> {
+		match changes.try_recv().ok()? {
+			StreamChange::Rate { bitrate, .. } => Some(bitrate?.plan.encoder_bps),
+			_ => None,
+		}
+	}
+
+	#[test]
+	fn a_bitrate_message_leaves_room_for_fec_audio_and_overhead() {
+		let (mut requests, mut changes) = requests();
+		assert!(requests.handle(SET_BITRATE_MESSAGE, &20_000_u32.to_le_bytes()));
+		assert_eq!(next_bitrate(&mut changes), Some(11_404_000));
+		// At most the bitrate of the launch, which the encoder was made for.
+		assert!(requests.handle(SET_BITRATE_MESSAGE, &80_000_u32.to_le_bytes()));
+		assert_eq!(next_bitrate(&mut changes), Some(23_404_000));
+	}
+
+	#[test]
+	fn a_bitrate_message_of_the_wrong_size_changes_nothing() {
+		let (mut requests, mut changes) = requests();
+		for body in [&[0x20, 0x4e][..], &[0x20, 0x4e, 0, 0, 0][..]] {
+			assert!(requests.handle(SET_BITRATE_MESSAGE, body));
+			assert_eq!(next_bitrate(&mut changes), None);
+		}
+	}
+
+	#[test]
+	fn a_client_that_joins_gets_the_bitrate_it_asked_for() {
+		let (mut requests, mut changes) = requests();
+		requests.use_joined_bitrate();
+		assert_eq!(next_bitrate(&mut changes), None);
+
+		requests.video.set_joined_bitrate(20_000);
+		requests.use_joined_bitrate();
+		assert_eq!(next_bitrate(&mut changes), Some(11_404_000));
+		// Only once: the client can change it after that.
+		requests.handle(SET_BITRATE_MESSAGE, &10_000_u32.to_le_bytes());
+		assert_eq!(next_bitrate(&mut changes), Some(5_404_000));
+		requests.use_joined_bitrate();
+		assert_eq!(next_bitrate(&mut changes), None);
 	}
 }

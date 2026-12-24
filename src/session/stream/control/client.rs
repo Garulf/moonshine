@@ -133,6 +133,7 @@ impl Client {
 				}
 				self.started = true;
 				self.hdr_due = true;
+				self.stream.use_joined_bitrate();
 				// A device without picture and sound only pings their ports.
 				if self.media == GuestMedia::Full {
 					self.video.trigger();

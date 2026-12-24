@@ -287,7 +287,8 @@ impl ActiveSession {
 	}
 
 	/// The streams of the session keep running and learn the client's address from its PINGs. PLAY
-	/// applies the keys of its `/resume`, so nothing of the ANNOUNCE is kept but its ciphers. A
+	/// applies the keys of its `/resume`, so nothing of the ANNOUNCE is kept but its ciphers and its
+	/// bitrate. A
 	/// client that asks for a stream that differs from the running one is refused.
 	fn announce_resume(
 		&mut self,
@@ -299,6 +300,7 @@ impl ActiveSession {
 			Ok(()) => {
 				tracing::info!("Resuming active session: accepting RTSP ANNOUNCE from reconnecting client.");
 				self.resume.set_ciphers(ciphers);
+				self.video_handle.set_joined_bitrate(video.launch_bitrate_kbps);
 				Ok(())
 			},
 			Err(ResumeAnnounceError::NoStagedResume) => {
