@@ -719,6 +719,17 @@ async fn run_packet_consumer(
 	}
 }
 
+/// The encoder's virtual buffer size: a frame's share of the bitrate, in the whole milliseconds that
+/// Vulkan takes.
+///
+/// Drivers cap a frame at this much of the bitrate (RADV: `ms / 1000 * bitrate`), but aim for exactly
+/// `bitrate / fps`. Rounded down, no frame could get its share, and the stream would stay below its
+/// bitrate. Rounded up, a frame can be up to a millisecond's worth larger, but only by what the frames
+/// before it left unused.
+fn virtual_buffer_size_ms(fps_millihz: u32) -> u32 {
+	1_000_000_u32.div_ceil(fps_millihz.max(1))
+}
+
 impl VideoPipeline {
 	#[allow(clippy::too_many_arguments)]
 	pub fn new(
@@ -1011,7 +1022,7 @@ impl VideoPipelineInner {
 		// The newest LTR frame the client acknowledged stays outside the window, to recover
 		// from a loss that covers all of it.
 		.with_acknowledged_references(ctx.acknowledged_references)
-		.with_virtual_buffer_size_ms(1_000_000 / shape.fps_millihz.max(1))
+		.with_virtual_buffer_size_ms(virtual_buffer_size_ms(shape.fps_millihz))
 		.with_initial_virtual_buffer_size_ms(0);
 
 		let config = if ctx.packed_444 {
@@ -1099,6 +1110,17 @@ mod tests {
 
 	const ABGR16161616F: u32 = 0x48344241; // "AB4H"
 	const XBGR16161616F: u32 = 0x48344258; // "XB4H"
+
+	#[test]
+	fn virtual_buffer_holds_at_least_a_frame() {
+		for fps in 10..=240 {
+			let size = super::virtual_buffer_size_ms(fps * 1000);
+			assert!(size * fps >= 1000, "{size} ms is less than a frame at {fps} fps");
+			assert!((size - 1) * fps < 1000, "{size} ms is more than needed at {fps} fps");
+		}
+		assert_eq!(super::virtual_buffer_size_ms(59_940), 17);
+		assert_eq!(super::virtual_buffer_size_ms(144_000), 7);
+	}
 
 	#[test]
 	fn drm_fourcc_abgr_xbgr_fp16_maps_to_rgba16f() {
