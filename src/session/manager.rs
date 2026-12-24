@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use async_shutdown::ShutdownManager;
 use tokio::sync::{Mutex, broadcast, watch};
+use tokio::time::Instant;
 
 use super::current::{CurrentSession, SessionState};
 use super::handshake::GuestHandshake;
@@ -145,6 +146,8 @@ pub enum SessionShutdownReason {
 	ManagerShutdown,
 	/// The session was stopped by the user.
 	UserStopped,
+	/// The application runs, but no client started the streams in time.
+	NoClient,
 	/// The launched application exited.
 	ApplicationStopped,
 	/// The launched application exited right after its start.
@@ -186,6 +189,9 @@ struct SessionManagerInner {
 
 	/// The current session, if any.
 	session: Option<CurrentSession>,
+
+	/// The shutdown of the last session, which can take seconds after it is forgotten.
+	last_stop: Option<ShutdownManager<SessionShutdownReason>>,
 
 	/// How many sessions there were.
 	sessions: u64,
@@ -248,6 +254,7 @@ impl SessionManagerInner {
 		if let Some(watchdog) = session.watchdog.take() {
 			watchdog.abort();
 		}
+		self.last_stop = Some(session.stop.clone());
 		if let Some(dvr) = &self.dvr {
 			dvr.untap();
 		}
@@ -328,6 +335,7 @@ impl SessionManager {
 			session_name: session_name.to_string(),
 			address,
 			session: None,
+			last_stop: None,
 			sessions: 0,
 			stats_tx: StatsSender::new(256),
 			guest_list: GuestList::default(),
@@ -390,6 +398,9 @@ impl SessionManager {
 		match &mut current.state {
 			SessionState::Launched { session, announced } => {
 				tracing::debug!("Stream contexts received via RTSP ANNOUNCE.");
+				// The compositor renders at the size of `/launch`. A client that resumes the
+				// session can ask for another one, which the encoder must not expect.
+				(video.width, video.height) = session.context().resolution;
 				// The DVR takes the owner's stream.
 				if let Some(dvr) = &inner.dvr {
 					dvr.tap_streams(&session.context().application.title, &mut video, &mut audio);
@@ -490,10 +501,25 @@ impl SessionManager {
 		Ok(guard.session.as_ref().and_then(|session| session.context()).cloned())
 	}
 
-	/// Initialize a new session with the provided context.
+	/// Wait until the last session has let go of its ports, but not longer than a stop may take.
+	async fn last_session_stopped(&self) {
+		let Some(last_stop) = self.inner.lock().await.last_stop.clone() else {
+			return;
+		};
+		let timeout = Duration::from_secs(SESSION_SHUTDOWN_TIMEOUT_SECS);
+		if tokio::time::timeout(timeout, last_stop.wait_shutdown_complete())
+			.await
+			.is_err()
+		{
+			tracing::warn!("The last session still stops. Starting a new one anyway.");
+		}
+	}
+
+	/// Initialize a new session with the provided context. Waits while the last one still stops.
 	///
 	/// The session is not launched until `launch_session` is called.
 	pub async fn initialize_session(&self, mut context: SessionContext) -> Result<(), ()> {
+		self.last_session_stopped().await;
 		let mut guard = self.inner.lock().await;
 
 		if guard.session.is_some() {
@@ -533,6 +559,7 @@ impl SessionManager {
 		};
 		guard.sessions += 1;
 		let number = guard.sessions;
+		let play_deadline = watch::Sender::new(None);
 		guard.session = Some(CurrentSession {
 			number,
 			state: SessionState::Initialized(Box::new(session)),
@@ -541,8 +568,10 @@ impl SessionManager {
 				number,
 				stop.clone(),
 				guard.shutdown.clone(),
+				play_deadline.subscribe(),
 			)),
 			stop,
+			play_deadline,
 			keys_tx,
 			owner: None,
 			moved: None,
@@ -577,12 +606,14 @@ impl SessionManager {
 			_ = stop.wait_shutdown_triggered() => Err(()),
 		};
 		let mut guard = self.inner.lock().await;
+		let stream_timeout = guard.settings.stream_timeout;
 		match (launched, guard.session(number)) {
 			(Ok(session), Some(current)) => {
 				current.state = SessionState::Launched {
 					session: Box::new(session),
 					announced: None,
 				};
+				current.wait_for_play(stream_timeout);
 				tracing::info!("Session launched successfully, waiting for RTSP ANNOUNCE.");
 				Ok(())
 			},
@@ -640,6 +671,7 @@ impl SessionManager {
 		match started {
 			Ok(active) => {
 				current.state = SessionState::Active(Box::new(active));
+				current.play_deadline.send_replace(None);
 				Ok(())
 			},
 			Err(()) => {
@@ -1203,6 +1235,7 @@ impl SessionManager {
 	/// The running client keeps its keys until then because ANNOUNCE can reject the new client.
 	pub(crate) async fn stage_resume_keys(&self, keys: SessionKeyData) -> Result<(), ()> {
 		let mut guard = self.inner.lock().await;
+		let stream_timeout = guard.settings.stream_timeout;
 		let Some(session) = &mut guard.session else {
 			tracing::warn!("No active streaming session to resume.");
 			return Err(());
@@ -1210,6 +1243,13 @@ impl SessionManager {
 		if session.stop.is_shutdown_triggered() {
 			tracing::warn!("Session is shutting down; rejecting resume.");
 			return Err(());
+		}
+		if matches!(session.state, SessionState::Launched { .. }) {
+			// The client that launched the session went away before it started the streams, so no
+			// stream uses the keys yet.
+			session.keys_tx.send_replace(keys);
+			session.wait_for_play(stream_timeout);
+			return Ok(());
 		}
 		let Some(active) = session.active_mut() else {
 			tracing::warn!("No active streaming session to resume.");
@@ -1230,6 +1270,7 @@ fn spawn_session_watchdog(
 	number: u64,
 	stop: ShutdownManager<SessionShutdownReason>,
 	shutdown: ShutdownManager<ShutdownReason>,
+	play_deadline: watch::Receiver<Option<Instant>>,
 ) -> tokio::task::JoinHandle<()> {
 	// Hold the application's shutdown open until the session has fully stopped:
 	// the process exits once it completes, and exiting while the session's
@@ -1251,6 +1292,9 @@ fn spawn_session_watchdog(
 			_ = shutdown.wait_shutdown_triggered() => {
 				tracing::debug!("Global shutdown triggered, stopping active session.");
 				let _ = stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown);
+			},
+			() = stop_without_client(&inner, number, play_deadline) => {
+				tracing::warn!("No client started the streams in time, stopping the session.");
 			},
 		}
 
@@ -1281,6 +1325,41 @@ fn spawn_session_watchdog(
 		}
 		drop(delay);
 	})
+}
+
+/// Stop session `number` when its play deadline passes.
+async fn stop_without_client(
+	inner: &Mutex<SessionManagerInner>,
+	number: u64,
+	mut play_deadline: watch::Receiver<Option<Instant>>,
+) {
+	loop {
+		let deadline = passed_deadline(&mut play_deadline).await;
+		// PLAY or a resume can have come first. Both change the deadline under the lock.
+		if let Some(session) = inner.lock().await.session(number)
+			&& *session.play_deadline.borrow() == Some(deadline)
+		{
+			let _ = session.stop.trigger_shutdown(SessionShutdownReason::NoClient);
+			return;
+		}
+	}
+}
+
+/// Wait until a deadline passes before it is changed, and return it.
+async fn passed_deadline(play_deadline: &mut watch::Receiver<Option<Instant>>) -> Instant {
+	loop {
+		let Some(deadline) = *play_deadline.borrow_and_update() else {
+			if play_deadline.changed().await.is_err() {
+				// The session is gone; its watchdog ends with it.
+				std::future::pending::<()>().await;
+			}
+			continue;
+		};
+		tokio::select! {
+			Ok(()) = play_deadline.changed() => {},
+			() = tokio::time::sleep_until(deadline) => return deadline,
+		}
+	}
 }
 
 /// Wait for the session to shut down within the given timeout.
@@ -1322,6 +1401,29 @@ pub(crate) struct SuspendHandle {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[tokio::test]
+	async fn a_deadline_passes_unless_it_is_changed_first() {
+		let soon = || Instant::now() + Duration::from_millis(50);
+		let quiet = Duration::from_millis(300);
+		let (deadline, mut changes) = watch::channel(None);
+		let passed = tokio::time::timeout(quiet, passed_deadline(&mut changes)).await;
+		assert!(passed.is_err(), "there is no deadline before the launch");
+
+		// The client starts its streams in time.
+		deadline.send_replace(Some(soon()));
+		let (passed, _) = tokio::join!(tokio::time::timeout(quiet, passed_deadline(&mut changes)), async {
+			tokio::time::sleep(Duration::from_millis(10)).await;
+			deadline.send_replace(None)
+		});
+		assert!(passed.is_err(), "the session stopped although a client streams");
+
+		// Nobody comes.
+		let last = soon();
+		deadline.send_replace(Some(last));
+		let passed = tokio::time::timeout(quiet, passed_deadline(&mut changes)).await;
+		assert_eq!(passed, Ok(last));
+	}
 
 	#[test]
 	fn only_the_device_the_stream_moved_to_keeps_the_move() {

@@ -2,9 +2,11 @@
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use async_shutdown::ShutdownManager;
+use tokio::sync::watch;
+use tokio::time::Instant;
 
 use super::manager::{SessionPhase, SessionShutdownReason, StreamMove};
 use super::{ActiveSession, InitializedSession, LaunchedSession, SessionContext, SessionKeysSender};
@@ -33,6 +35,9 @@ pub(super) struct CurrentSession {
 	pub state: SessionState,
 	/// Stops the session's compositor and streams.
 	pub stop: ShutdownManager<SessionShutdownReason>,
+	/// When the session stops unless a client has started its streams by then. Only a launched
+	/// session has one: the control stream watches over an active session.
+	pub play_deadline: watch::Sender<Option<Instant>>,
 	/// Publishes a resuming client's keys to the running video, audio, and control streams.
 	pub keys_tx: SessionKeysSender,
 	/// Ends the session when a part of it stops unexpectedly.
@@ -48,6 +53,12 @@ pub(super) struct CurrentSession {
 }
 
 impl CurrentSession {
+	/// Give a client `stream_timeout` seconds, from now, to start the streams.
+	pub fn wait_for_play(&self, stream_timeout: u64) {
+		let deadline = Instant::now().checked_add(Duration::from_secs(stream_timeout));
+		self.play_deadline.send_replace(deadline);
+	}
+
 	/// The session's application and parameters, except while it changes its state.
 	pub fn context(&self) -> Option<&SessionContext> {
 		match &self.state {
