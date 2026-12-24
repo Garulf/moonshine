@@ -10,9 +10,10 @@
 //! 3. It makes K: a private copy of the sandbox's mount namespace that keeps [`HOSTDEV`]. Then it
 //!    unmounts [`HOSTDEV`] in the sandbox, and Moonshine lets the application start.
 //! 4. `add <node>`: clone the node in K (`open_tree`), go back to the sandbox, create an empty
-//!    placeholder file, and attach the clone on it (`move_mount`). Repeat in each nested mount
-//!    namespace, such as pressure-vessel's: those copied the sandbox's mounts when they started, and
-//!    do not get new ones.
+//!    placeholder file that nobody may open, and attach the clone on it (`move_mount`). Repeat in
+//!    each nested mount namespace, such as pressure-vessel's: those copied the sandbox's mounts when
+//!    they started, and do not get new ones. Then change the placeholder's mode in K, where no node
+//!    covers it, so programs that watch `/dev/input` look at the node again.
 //! 5. `remove <node>`: unmount it in the sandbox, and delete the placeholder. Deleting a mount point
 //!    also detaches it in the other namespaces (Linux 3.18 and later).
 //!
@@ -197,7 +198,24 @@ impl DeviceHelper {
 				eprintln!("moonshine sandbox-devices: add {node} in the namespace of {pid}: {e}");
 			}
 		}
+
+		// The node is in every namespace now, but a mount sends no inotify event. Programs that
+		// watch `/dev/input` (SDL, Wine) tried the placeholder when it appeared and could not open
+		// it; this tells them to try again.
+		if let Err(e) = self.reveal(&target) {
+			eprintln!("moonshine sandbox-devices: add {node}: {e}");
+		}
 		Ok(())
+	}
+
+	/// Make the placeholder readable, from K, where no node is mounted on it. That sends an inotify
+	/// `IN_ATTRIB` for the path to every namespace that shares the sandbox's `/dev`.
+	fn reveal(&self, target: &CString) -> Result<(), String> {
+		setns(&self.shadow_ns).map_err(|e| format!("enter the copy: {e}"))?;
+		// SAFETY: valid path.
+		let changed = check(unsafe { libc::chmod(target.as_ptr(), 0o600) });
+		setns(&self.sandbox_ns).map_err(|e| format!("return to the sandbox: {e}"))?;
+		changed.map_err(|e| format!("change the mode of the placeholder: {e}"))
 	}
 
 	fn remove(&self, node: &str) -> Result<(), String> {
@@ -316,14 +334,7 @@ impl DeviceHelper {
 
 /// Create the placeholder file and attach the cloned node on it, in the current namespace.
 fn attach(tree: &OwnedFd, target: &CString) -> Result<(), String> {
-	// SAFETY: valid path. O_EXCL is not used: in a nested namespace the placeholder already exists
-	// (it is on the same tmpfs).
-	let file = unsafe { libc::open(target.as_ptr(), libc::O_CREAT | libc::O_WRONLY | libc::O_CLOEXEC, 0o600) };
-	if file < 0 {
-		return Err(format!("create {target:?}: {}", io::Error::last_os_error()));
-	}
-	// SAFETY: a valid fd.
-	unsafe { libc::close(file) };
+	create_placeholder(target)?;
 	// SAFETY: valid fds and paths.
 	let result = unsafe {
 		libc::syscall(
@@ -339,6 +350,35 @@ fn attach(tree: &OwnedFd, target: &CString) -> Result<(), String> {
 		return Err(format!("mount {target:?}: {}", io::Error::last_os_error()));
 	}
 	Ok(())
+}
+
+/// An empty file to mount a node on, with no permissions, unless the path exists: in a nested
+/// namespace the placeholder is already there (it is on the same tmpfs).
+///
+/// SDL and Wine watch `/dev/input` with inotify and open a node as soon as it appears, which is
+/// before the node is mounted on it. An empty file that opens looks to them like a pad without
+/// buttons: SDL drops it, and Wine keeps it as that pad, both for good, since the mount that follows
+/// sends no event. A file that does not open is tried again on the `IN_ATTRIB` that
+/// [`DeviceHelper::reveal`] sends.
+fn create_placeholder(target: &CString) -> Result<(), String> {
+	// SAFETY: valid path.
+	let file = unsafe {
+		libc::open(
+			target.as_ptr(),
+			libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_CLOEXEC,
+			0,
+		)
+	};
+	if file >= 0 {
+		// SAFETY: a valid fd.
+		unsafe { libc::close(file) };
+		return Ok(());
+	}
+	let error = io::Error::last_os_error();
+	match error.raw_os_error() {
+		Some(libc::EEXIST) => Ok(()),
+		_ => Err(format!("create {target:?}: {error}")),
+	}
 }
 
 /// Join the user namespace that owns a mount namespace, then the mount namespace.
@@ -452,5 +492,34 @@ mod tests {
 		assert!(parse_request("add /dev/moonshine-uinput-moonshine").is_err());
 		assert!(parse_request("mount /dev/input/event1").is_err());
 		assert!(parse_request("add").is_err());
+	}
+
+	fn scratch_path(name: &str) -> CString {
+		let dir = std::env::temp_dir().join(format!("moonshine-device-helper-{}-{name}", std::process::id()));
+		let _ = std::fs::remove_file(&dir);
+		cstring(dir.to_str().unwrap()).unwrap()
+	}
+
+	#[test]
+	fn placeholder_cannot_be_opened_until_revealed() {
+		use std::os::unix::fs::PermissionsExt;
+		let path = scratch_path("new");
+		create_placeholder(&path).unwrap();
+		let file = Path::new(path.to_str().unwrap());
+		assert_eq!(std::fs::metadata(file).unwrap().permissions().mode() & 0o777, 0);
+		std::fs::remove_file(file).unwrap();
+	}
+
+	#[test]
+	fn placeholder_leaves_an_existing_file_alone() {
+		use std::os::unix::fs::PermissionsExt;
+		let path = scratch_path("existing");
+		let file = Path::new(path.to_str().unwrap());
+		std::fs::write(file, b"node").unwrap();
+		std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o640)).unwrap();
+		create_placeholder(&path).unwrap();
+		assert_eq!(std::fs::read(file).unwrap(), b"node");
+		assert_eq!(std::fs::metadata(file).unwrap().permissions().mode() & 0o777, 0o640);
+		std::fs::remove_file(file).unwrap();
 	}
 }
