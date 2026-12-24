@@ -20,9 +20,7 @@
 //!
 //! A client that sends neither attribute, such as stock Moonlight, gets the stock ciphers.
 
-use aes_gcm::Aes128Gcm;
-use aes_gcm::aead::{AeadInPlace, KeyInit};
-use chacha20poly1305::ChaCha20Poly1305;
+use aws_lc_rs::aead::{AES_128_GCM, Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use hkdf::Hkdf;
 use sha2::Sha256;
 
@@ -122,22 +120,26 @@ pub(crate) fn stream_nonce(key_id: u32, counter: u64) -> [u8; 12] {
 }
 
 /// An AEAD with its key, for one stream.
-pub(crate) enum Aead {
-	Aes128Gcm(Box<Aes128Gcm>),
-	ChaCha20Poly1305(Box<ChaCha20Poly1305>),
-}
+pub(crate) struct Aead(LessSafeKey);
 
 impl Aead {
+	/// `None` for a key that does not have the cipher's length.
+	fn new(cipher: Cipher, key: &[u8]) -> Option<Self> {
+		let algorithm = match cipher {
+			Cipher::Aes128Gcm => &AES_128_GCM,
+			Cipher::ChaCha20Poly1305 => &CHACHA20_POLY1305,
+		};
+		Some(Self(LessSafeKey::new(UnboundKey::new(algorithm, key).ok()?)))
+	}
+
 	/// The AEAD of video and control: AES-128-GCM under the launch key, or ChaCha20-Poly1305 under
 	/// the key derived from it. `None` for a launch key that is not 16 bytes.
 	pub fn session(cipher: Cipher, keys: &SessionKeyData) -> Option<Self> {
 		let (key, key_id) = launch_key(keys)?;
-		Some(match cipher {
-			Cipher::Aes128Gcm => Self::Aes128Gcm(Box::new(Aes128Gcm::new(key.into()))),
-			Cipher::ChaCha20Poly1305 => {
-				Self::ChaCha20Poly1305(Box::new(ChaCha20Poly1305::new(&chacha20_key(key, key_id).into())))
-			},
-		})
+		match cipher {
+			Cipher::Aes128Gcm => Self::new(cipher, key),
+			Cipher::ChaCha20Poly1305 => Self::new(cipher, &chacha20_key(key, key_id)),
+		}
 	}
 
 	/// The AEAD of AEAD audio packets.
@@ -152,40 +154,33 @@ impl Aead {
 
 	fn stream(cipher: Cipher, keys: &SessionKeyData, label: &[u8]) -> Option<Self> {
 		let (key, key_id) = launch_key(keys)?;
-		Some(match cipher {
-			Cipher::Aes128Gcm => {
-				let mut stream = [0u8; 16];
-				stream_key(key, key_id, label, &mut stream);
-				Self::Aes128Gcm(Box::new(Aes128Gcm::new(&stream.into())))
-			},
-			Cipher::ChaCha20Poly1305 => {
-				let mut stream = [0u8; 32];
-				stream_key(key, key_id, label, &mut stream);
-				Self::ChaCha20Poly1305(Box::new(ChaCha20Poly1305::new(&stream.into())))
-			},
-		})
+		let mut stream = [0u8; 32];
+		let stream = match cipher {
+			Cipher::Aes128Gcm => &mut stream[..16],
+			Cipher::ChaCha20Poly1305 => &mut stream[..],
+		};
+		stream_key(key, key_id, label, stream);
+		Self::new(cipher, stream)
 	}
 
 	/// Encrypts `buffer` in place and returns the tag.
 	pub fn seal(&self, nonce: &[u8; 12], associated: &[u8], buffer: &mut [u8]) -> Option<[u8; TAG_SIZE]> {
-		let tag = match self {
-			Self::Aes128Gcm(aead) => aead.encrypt_in_place_detached(nonce.into(), associated, buffer),
-			Self::ChaCha20Poly1305(aead) => aead.encrypt_in_place_detached(nonce.into(), associated, buffer),
-		};
-		tag.ok().map(Into::into)
+		let nonce = Nonce::assume_unique_for_key(*nonce);
+		let tag = (self.0)
+			.seal_in_place_separate_tag(nonce, Aad::from(associated), buffer)
+			.ok()?;
+		tag.as_ref().try_into().ok()
 	}
 
 	/// Decrypts `buffer` in place, or returns `false` (with `buffer` in an unknown state) when it
 	/// does not authenticate.
 	#[must_use]
 	pub fn open(&self, nonce: &[u8; 12], associated: &[u8], buffer: &mut [u8], tag: &[u8; TAG_SIZE]) -> bool {
-		match self {
-			Self::Aes128Gcm(aead) => aead.decrypt_in_place_detached(nonce.into(), associated, buffer, tag.into()),
-			Self::ChaCha20Poly1305(aead) => {
-				aead.decrypt_in_place_detached(nonce.into(), associated, buffer, tag.into())
-			},
-		}
-		.is_ok()
+		let nonce = Nonce::assume_unique_for_key(*nonce);
+		let sealed = buffer.to_vec();
+		(self.0)
+			.open_separate_gather(nonce, Aad::from(associated), &sealed, tag, buffer)
+			.is_ok()
 	}
 }
 
