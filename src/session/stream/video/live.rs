@@ -15,6 +15,8 @@ pub(crate) struct LiveVideo {
 	pub timing: HostTiming,
 	/// The stream's share of video FEC, in percent of the data.
 	fec_percent: AtomicU8,
+	/// The encoder's bitrate, in bits per second.
+	encoder_bps: AtomicU64,
 	/// Whether the client is away: its encoder skips the captures until it is back, and then
 	/// starts again with a key frame.
 	away: AtomicBool,
@@ -24,9 +26,10 @@ pub(crate) struct LiveVideo {
 }
 
 impl LiveVideo {
-	pub fn new(fec_percent: u8) -> Self {
+	pub fn new(fec_percent: u8, encoder_bps: usize) -> Self {
 		Self {
 			fec_percent: AtomicU8::new(fec_percent),
+			encoder_bps: AtomicU64::new(encoder_bps as u64),
 			..Default::default()
 		}
 	}
@@ -37,6 +40,14 @@ impl LiveVideo {
 
 	pub fn set_fec_percentage(&self, percent: u8) {
 		self.fec_percent.store(percent, Ordering::Relaxed);
+	}
+
+	pub fn encoder_bps(&self) -> usize {
+		self.encoder_bps.load(Ordering::Relaxed) as usize
+	}
+
+	pub fn set_encoder_bps(&self, bps: u32) {
+		self.encoder_bps.store(u64::from(bps), Ordering::Relaxed);
 	}
 
 	pub fn loss_pace(&self) -> Option<u64> {

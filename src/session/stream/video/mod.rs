@@ -77,6 +77,24 @@ pub struct VideoStreamConfig {
 	/// What percentage of data packets should be parity packets.
 	pub fec_percentage: u8,
 
+	/// Rate at which video packets are sent, in megabits per second.
+	///
+	/// `0` sends each frame as fast as the client's link allows, or as the
+	/// network card can when the client doesn't tell, which can overflow the
+	/// buffers of a slower link on the way to the client, such as Wi-Fi. A
+	/// non-zero value spreads the packets of a frame out to this rate instead,
+	/// counting the FEC packets and the Ethernet, IP and UDP headers. A frame
+	/// takes longer to send at a lower rate: 75 kB, a full frame of a 40 Mb/s
+	/// stream at 60 fps, takes 12 ms at 50 Mb/s.
+	///
+	/// Keyframes are sent at the same rate. The frames after a large one wait
+	/// for it, and when more than a few wait, new captures are dropped before
+	/// they are encoded. A rate that is too low for the stream's bitrate is
+	/// raised to what the stream needs, also when the bitrate changes while
+	/// streaming. Streams to a browser are not affected.
+	#[serde(default)]
+	pub send_rate_mbps: u32,
+
 	/// Whether to enable video stream encryption (AES-128-GCM).
 	#[serde(default)]
 	pub encrypt: bool,
@@ -192,6 +210,7 @@ impl Default for VideoStreamConfig {
 		Self {
 			port: 47998,
 			fec_percentage: 20,
+			send_rate_mbps: 0,
 			encrypt: false,
 			log_frame_spikes: false,
 			max_packet_size: 0,
@@ -994,7 +1013,17 @@ impl VideoPort {
 			client_fec::FecChoice::Fixed(percent) => percent,
 			client_fec::FecChoice::Host | client_fec::FecChoice::Auto => config.fec_percentage,
 		};
-		let live = Arc::new(LiveVideo::new(fec_percent));
+		let live = Arc::new(LiveVideo::new(fec_percent, context.bitrate));
+		let send_rate_mbps = config.send_rate_mbps;
+		if let Some(rate) = pacing::send_rate(send_rate_mbps, context.bitrate, fec_percent) {
+			if rate > u64::from(send_rate_mbps) * 1_000_000 {
+				tracing::warn!(
+					"send_rate_mbps {send_rate_mbps} is too low for this stream, sending at up to {} kb/s instead.",
+					rate / 1_000
+				);
+			}
+			tracing::info!("Sending video packets at {} kb/s.", rate / 1_000);
+		}
 		// PyroWave keeps its own share.
 		let fec_auto =
 			context.fec_choice == client_fec::FecChoice::Auto && context.video_format != VideoFormat::PyroWave;
@@ -1027,6 +1056,7 @@ impl VideoPort {
 			keep_awake_rx,
 			// PyroWave has a pace of its own.
 			pacing::Pacer::new(context.pace, context.video_format != VideoFormat::PyroWave),
+			send_rate_mbps,
 		);
 
 		// Spawn pipeline thread — gated behind start.
@@ -1112,6 +1142,7 @@ fn spawn_handle_video_packets(
 	encrypted: bool,
 	mut keep_awake: watch::Receiver<Option<std::time::Duration>>,
 	mut pacer: pacing::Pacer,
+	send_rate_mbps: u32,
 ) {
 	tokio::spawn(async move {
 		if !start.wait(&stop_session_manager).await {
@@ -1167,8 +1198,8 @@ fn spawn_handle_video_packets(
 					match batch {
 						Ok(Some(batch)) => {
 							// Taking the batch frees its frame's in-flight slot, so a slow
-							// send doesn't hold back encoding; a stall still fills the
-							// slots with the batches queued behind it.
+							// or paced send doesn't hold back encoding; falling behind
+							// still fills the slots with the batches queued behind it.
 							let (epoch, payload, encoded) = batch.into_parts();
 							// Frames from before a reset would reach the new client with old
 							// frame numbers, making it drop the reset frames as stale.
@@ -1215,7 +1246,9 @@ fn spawn_handle_video_packets(
 								// stops draining cannot block session shutdown.
 								let sent = stop_session_manager
 									.wrap_cancel(async {
-										let Some(group) = pacer.group(shard_size, live.loss_pace()) else {
+										let send_rate =
+											pacing::send_rate(send_rate_mbps, live.encoder_bps(), live.fec_percentage());
+										let Some(group) = pacer.group(shard_size, live.loss_pace(), send_rate) else {
 											record(shards.as_bytes());
 											return socket.send_batch(&shards, addr).await;
 										};
@@ -1333,6 +1366,7 @@ mod tests {
 			false,
 			watch::channel(None).1,
 			pacing::Pacer::new(None, true),
+			0,
 		);
 
 		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
@@ -1365,6 +1399,7 @@ mod tests {
 			false,
 			watch::channel(None).1,
 			pacing::Pacer::new(None, true),
+			0,
 		);
 
 		let in_flight = Arc::new(AtomicUsize::new(0));
@@ -1385,6 +1420,104 @@ mod tests {
 		})
 		.await
 		.expect("sender kept in-flight slots after taking their batches");
+	}
+
+	#[test]
+	fn send_rate_is_read_from_the_config_file() {
+		let config: crate::config::Config = toml::from_str("[stream.video]\nsend_rate_mbps = 50\n").unwrap();
+		assert_eq!(config.stream.video.send_rate_mbps, 50);
+		let config: crate::config::Config = toml::from_str("[stream.video]\nfec_percentage = 40\n").unwrap();
+		assert_eq!(config.stream.video.send_rate_mbps, 0);
+	}
+
+	/// A started packet handler with `send_rate_mbps`, and its client.
+	async fn paced_handler(
+		send_rate_mbps: u32,
+	) -> (
+		mpsc::Sender<PacketBatch>,
+		tokio::net::UdpSocket,
+		ShutdownManager<SessionShutdownReason>,
+	) {
+		let socket = Arc::new(UdpGsoSocket::new("127.0.0.1", 0).await.unwrap());
+		let address = socket.local_addr().unwrap();
+		let (packet_tx, packet_rx) = mpsc::channel(MAX_FRAMES_IN_FLIGHT);
+		let start = StartSignal::new();
+		let stop = ShutdownManager::new();
+		let routes = PingRoutes::new(Port::Video);
+		spawn_handle_video_packets(
+			packet_rx,
+			socket.clone(),
+			routes.add(test_keys(), true),
+			start.waiter(),
+			broadcast::channel(1).0,
+			Arc::new(AtomicBool::new(false)),
+			stop.clone(),
+			watch::channel(VideoSink::GameStream).1,
+			Arc::new(congestion::SendLog::new()),
+			Default::default(),
+			false,
+			watch::channel(None).1,
+			pacing::Pacer::new(None, true),
+			send_rate_mbps,
+		);
+		spawn_video_port(socket, routes, stop.clone());
+		let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		client.send_to(b"PING", address).await.unwrap();
+		start.trigger();
+		tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+		(packet_tx, client, stop)
+	}
+
+	#[tokio::test]
+	async fn paced_frames_are_spread_and_queue_up_to_the_in_flight_limit() {
+		use std::sync::atomic::AtomicUsize;
+
+		let (packet_tx, client, _stop) = paced_handler(8).await;
+		let in_flight = Arc::new(AtomicUsize::new(0));
+
+		// A frame that takes half a second to send.
+		let sent = std::time::Instant::now();
+		packet_tx
+			.try_send(PacketBatch::with_shards(500, 1000, &in_flight))
+			.unwrap();
+		let mut buf = [0; 2000];
+		client.recv_from(&mut buf).await.unwrap();
+		assert_eq!(in_flight.load(Ordering::Relaxed), 0);
+
+		// The frames behind it keep their slots, so the encoding thread drops captures.
+		for _ in 0..MAX_FRAMES_IN_FLIGHT {
+			packet_tx.try_send(PacketBatch::holding_slot(&in_flight)).unwrap();
+		}
+		tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+		assert_eq!(in_flight.load(Ordering::Relaxed), MAX_FRAMES_IN_FLIGHT);
+
+		// They are sent once the large frame is.
+		tokio::time::timeout(std::time::Duration::from_secs(5), async {
+			while in_flight.load(Ordering::Relaxed) > 0 {
+				tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+			}
+		})
+		.await
+		.expect("sender kept in-flight slots after the paced frame");
+		let took = sent.elapsed();
+		assert!(took >= std::time::Duration::from_millis(450), "took {took:?}");
+	}
+
+	#[tokio::test]
+	async fn shutdown_interrupts_a_paced_frame() {
+		let (packet_tx, client, stop) = paced_handler(8).await;
+
+		// A frame that takes 10 s to send.
+		packet_tx
+			.try_send(PacketBatch::with_shards(10_000, 1000, &Default::default()))
+			.unwrap();
+		let mut buf = [0; 2000];
+		client.recv_from(&mut buf).await.unwrap();
+
+		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
+		tokio::time::timeout(std::time::Duration::from_secs(1), packet_tx.closed())
+			.await
+			.expect("packet handler kept sending after shutdown");
 	}
 
 	#[test]

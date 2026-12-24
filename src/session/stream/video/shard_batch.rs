@@ -19,11 +19,6 @@ impl ShardBatch {
 		}
 	}
 
-	#[cfg(test)]
-	pub fn empty() -> Self {
-		Self::new(0, 0)
-	}
-
 	/// Raw contiguous buffer for GSO sends.
 	pub fn as_bytes(&self) -> &[u8] {
 		&self.data

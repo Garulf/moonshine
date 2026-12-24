@@ -433,6 +433,7 @@ impl<'a> EncodeLoop<'a> {
 		match self.encoder.set_bitrate(encoder_bps) {
 			Ok(()) => {
 				self.encoder_bps = Some(encoder_bps);
+				self.live.set_encoder_bps(encoder_bps);
 				true
 			},
 			Err(e) => {

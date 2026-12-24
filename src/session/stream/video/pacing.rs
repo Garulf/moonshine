@@ -6,7 +6,8 @@
 //! (`x-ss-video[0].pyrowavePaceMbps`, for PyroWave) gets each frame in groups of one millisecond
 //! at that pace. This costs no time on arrival, as the client's link carries it no faster.
 //!
-//! A client that loses frames gets a pace too, in smaller groups (see `loss_pace`).
+//! A client that loses frames gets a pace too, in smaller groups (see `loss_pace`). The host's
+//! config can also set a rate for every client (`send_rate_mbps`).
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
@@ -38,6 +39,20 @@ pub fn pace(link_mbps: u32, measured_mbps: u32, host_mbps: u32, bitrate: usize) 
 	Some((mbps * 1e6).max(bitrate as f64 * ABOVE_BITRATE) as u64)
 }
 
+/// The rate that `send_rate_mbps` sets, in bits per second. `None`: it sets none. `bitrate` is the
+/// encoder's now, in bits per second.
+///
+/// `send_rate_mbps` holds for every client, so one that is too low for this stream is raised instead
+/// of making the stream drop frames all the time.
+pub fn send_rate(send_rate_mbps: u32, bitrate: usize, fec_percent: u8) -> Option<u64> {
+	if send_rate_mbps == 0 {
+		return None;
+	}
+	let with_fec = bitrate as u64 * (100 + u64::from(fec_percent)) / 100;
+	// A quarter more covers the packet headers and lets frames behind a large one catch up.
+	Some((u64::from(send_rate_mbps) * 1_000_000).max(with_fec * 5 / 4))
+}
+
 /// Says when each group of packets may leave.
 pub(super) struct Pacer {
 	/// The pace of the client's link; `None`: as fast as the packets go.
@@ -65,9 +80,10 @@ impl Pacer {
 	}
 
 	/// How many packets of `size` bytes make a group, for the next frame, with the pace after
-	/// lost frames. `None`: the whole frame goes at once.
-	pub fn group(&mut self, size: usize, loss_pace: Option<u64>) -> Option<usize> {
-		let (pace, group) = match (self.link, loss_pace.filter(|_| self.after_loss)) {
+	/// lost frames and the host's own `send_rate`. `None`: the whole frame goes at once.
+	pub fn group(&mut self, size: usize, loss_pace: Option<u64>, send_rate: Option<u64>) -> Option<usize> {
+		let link = self.link.into_iter().chain(send_rate).min();
+		let (pace, group) = match (link, loss_pace.filter(|_| self.after_loss)) {
 			(link, Some(pace)) if link.is_none_or(|link| pace < link) => (pace, LOSS_GROUP),
 			(Some(link), _) => (link, GROUP),
 			(None, _) => return None,
@@ -163,20 +179,42 @@ mod tests {
 	#[tokio::test]
 	async fn the_pace_after_lost_frames_has_small_groups() {
 		let mut pacer = Pacer::new(None, true);
-		assert_eq!(pacer.group(1440, None), None);
-		assert_eq!(pacer.group(1440, Some(225_000_000)), Some(4));
-		assert_eq!(Pacer::new(None, false).group(1440, Some(225_000_000)), None);
+		assert_eq!(pacer.group(1440, None, None), None);
+		assert_eq!(pacer.group(1440, Some(225_000_000), None), Some(4));
+		assert_eq!(Pacer::new(None, false).group(1440, Some(225_000_000), None), None);
 		// The slower pace counts.
 		assert_eq!(
-			Pacer::new(Some(100_000_000), true).group(1440, Some(225_000_000)),
+			Pacer::new(Some(100_000_000), true).group(1440, Some(225_000_000), None),
 			Some(8)
 		);
+	}
+
+	#[test]
+	fn send_rate_is_raised_to_what_the_stream_needs() {
+		assert_eq!(send_rate(0, 20_000_000, 40), None);
+		assert_eq!(send_rate(50, 20_000_000, 40), Some(50_000_000));
+		// 20 Mb/s with 40% FEC is 28 Mb/s, and a quarter more for headers and catching up.
+		assert_eq!(send_rate(10, 20_000_000, 40), Some(35_000_000));
+		// A lower live bitrate lowers it again, but not below the configured rate.
+		assert_eq!(send_rate(10, 8_000_000, 40), Some(14_000_000));
+		assert_eq!(send_rate(10, 500_000, 40), Some(10_000_000));
+	}
+
+	#[tokio::test]
+	async fn the_send_rate_joins_the_other_paces() {
+		// Four packets of 1440 bytes and their headers take a millisecond.
+		let rate = Some(50_000_000);
+		assert_eq!(Pacer::new(None, true).group(1440, None, rate), Some(4));
+		assert_eq!(Pacer::new(None, false).group(1440, None, rate), Some(4));
+		// The slowest counts.
+		assert_eq!(Pacer::new(Some(25_000_000), true).group(1440, None, rate), Some(2));
+		assert_eq!(Pacer::new(Some(100_000_000), true).group(1440, None, rate), Some(4));
 	}
 
 	#[tokio::test]
 	async fn groups_leave_a_millisecond_apart() {
 		let mut pacer = Pacer::new(Some(1_000_000_000), true);
-		let group = pacer.group(1440, None).unwrap();
+		let group = pacer.group(1440, None, None).unwrap();
 		assert_eq!(group, 83);
 		let start = Instant::now();
 		for _ in 0..11 {

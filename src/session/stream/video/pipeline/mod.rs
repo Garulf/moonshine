@@ -391,10 +391,16 @@ impl PacketBatch {
 	/// the consumer would produce it.
 	#[cfg(test)]
 	pub(super) fn holding_slot(in_flight: &Arc<AtomicUsize>) -> Self {
+		Self::with_shards(0, 0, in_flight)
+	}
+
+	/// Like [`Self::holding_slot`], with `count` zeroed shards of `size` bytes.
+	#[cfg(test)]
+	pub(super) fn with_shards(count: usize, size: usize, in_flight: &Arc<AtomicUsize>) -> Self {
 		in_flight.fetch_add(1, Ordering::Relaxed);
 		Self {
 			epoch: 0,
-			payload: BatchPayload::Shards(ShardBatch::empty()),
+			payload: BatchPayload::Shards(ShardBatch::new(count, size)),
 			timing: None,
 			in_flight: InFlightGuard(in_flight.clone()),
 		}
