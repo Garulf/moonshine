@@ -36,7 +36,7 @@ pub(crate) mod rate_control;
 mod shard_batch;
 
 pub use crate::session::compositor::frame::FrameColorSpace;
-use gso_socket::UdpGsoSocket;
+use gso_socket::{BatchOutcome, OutageTracker, UdpGsoSocket};
 use live::LiveVideo;
 pub(crate) use pipeline::KcmpProbe;
 use pipeline::{BatchPayload, MAX_FRAMES_IN_FLIGHT, PacketBatch, VideoPipeline};
@@ -1163,6 +1163,7 @@ fn spawn_handle_video_packets(
 		let mut client_address = address.current();
 		// Epoch of the last reset fired; batches packetized before it carry old counters.
 		let mut reset_epoch = 0u32;
+		let mut outages = OutageTracker::default();
 		// Rate-limits the GSO-fallback warning.
 		let mut last_send_warn: Option<std::time::Instant> = None;
 
@@ -1262,27 +1263,31 @@ fn spawn_handle_video_packets(
 											record(shards.as_bytes());
 											return socket.send_batch(&shards, addr).await;
 										};
-										let mut failed_chunks = 0;
+										let mut outcome = BatchOutcome::default();
 										for group in shards.as_bytes().chunks(group * shard_size) {
 											pacer.wait(group.len() / shard_size, shard_size).await;
 											record(group);
-											failed_chunks += socket.send_part(group, shard_size, addr).await;
+											if socket.send_part(group, shard_size, addr, &mut outcome).await.is_break() {
+												break;
+											}
 										}
-										failed_chunks
+										outcome
 									})
 									.await;
 								last_send = tokio::time::Instant::now();
 								match sent {
-									Ok(failed_chunks) => {
+									Ok(outcome) => {
+										outages.report(&outcome, addr);
 										if let Some(encoded) = encoded {
 											live.timing.sent(encoded, now, last_send.into_std());
 										}
-										if failed_chunks > 0
+										if outcome.fallback_chunks > 0
 											&& last_send_warn
 												.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1))
 										{
 											tracing::warn!(
-												"GSO send failed for {failed_chunks} chunk(s), sent per-shard instead"
+												"GSO send failed for {} chunk(s), sent per-shard instead",
+												outcome.fallback_chunks
 											);
 											last_send_warn = Some(std::time::Instant::now());
 										}
