@@ -228,18 +228,15 @@ impl<'a> EncodeLoop<'a> {
 		// The compositor is launched before the streams start.
 		let mut frames = frames.subscribe()?;
 		while !stop.is_shutdown_triggered() {
-			self.key_frame_due = false;
-			self.follow_presence();
-			self.take_resets();
-			self.take_key_frame_requests();
-			self.take_reference_requests();
-			self.apply_changes();
-
 			let repeat_at = (self.slow_game.due()).filter(|_| self.live.timing.repeats() && !self.away);
 			let wait = repeat_at.map_or(self.frame_interval, |at| {
 				at.saturating_duration_since(Instant::now()).min(self.frame_interval)
 			});
-			match frames.recv_timeout(wait) {
+			let received = frames.recv_timeout(wait);
+			// After the wait, so this frame answers what the client asked for meanwhile.
+			self.follow_presence();
+			self.take_requests();
+			match received {
 				// While the client is away, the captures are dropped before the encoder.
 				Ok(_) if self.away => {},
 				Ok(frame) => {
@@ -262,6 +259,15 @@ impl<'a> EncodeLoop<'a> {
 			tracing::warn!("Failed to flush encoder: {e}");
 		}
 		Ok(())
+	}
+
+	/// Take what the client and the session asked for since the last call, for the next submitted
+	/// frame.
+	fn take_requests(&mut self) {
+		self.take_resets();
+		self.take_key_frame_requests();
+		self.take_reference_requests();
+		self.apply_changes();
 	}
 
 	fn request_key_frame(&mut self) {
@@ -313,6 +319,13 @@ impl<'a> EncodeLoop<'a> {
 		self.numbers.restart();
 		self.recovery_due = false;
 		self.request_key_frame();
+	}
+
+	/// The key frame or recovery frame that the client waits for was submitted, or is left to the
+	/// next capture.
+	fn answered(&mut self) {
+		self.key_frame_due = false;
+		self.recovery_due = false;
 	}
 
 	fn take_key_frame_requests(&mut self) {
@@ -482,7 +495,7 @@ impl<'a> EncodeLoop<'a> {
 		if (self.key_frame_due || self.recovery_due || beat.is_some()) && self.has_encoded && !self.away {
 			self.encode_again(beat)?;
 		}
-		if !self.key_frame_due && self.last_frame_at.elapsed() > Duration::from_secs(5) {
+		if self.last_frame_at.elapsed() > Duration::from_secs(5) {
 			tracing::warn!("No frames received for 5 seconds");
 			self.last_frame_at = Instant::now();
 		}
@@ -515,7 +528,7 @@ impl<'a> EncodeLoop<'a> {
 				};
 				self.numbers.next += 1;
 				self.live.counters.repeated();
-				self.recovery_due = false;
+				self.answered();
 				self.encoded.send(context, packet);
 			},
 			Err(PixelForgeError::DeviceLost) => {
@@ -524,7 +537,8 @@ impl<'a> EncodeLoop<'a> {
 			Err(e) => {
 				tracing::warn!("Failed to re-encode frame for IDR or recovery: {e}");
 				// Don't retry every interval: make the next captured frame an IDR.
-				if std::mem::take(&mut self.recovery_due) {
+				if self.key_frame_due || self.recovery_due {
+					self.answered();
 					self.encoder.request_idr();
 				}
 			},
@@ -587,9 +601,9 @@ impl<'a> EncodeLoop<'a> {
 		};
 		let imported_at = Instant::now();
 
-		// A change that came while waiting for the frame applies first, so a new size and rate make
-		// one encoder.
-		self.apply_changes();
+		// What came while the compositor finished the frame applies to it too. A new size and rate
+		// then make one encoder.
+		self.take_requests();
 		let ferriscope::FrameData::DmaBuf(dmabuf) = &frame.data;
 		let size = (dmabuf.dmabuf.width(), dmabuf.dmabuf.height());
 		self.follow_shape(size)?;
@@ -617,7 +631,7 @@ impl<'a> EncodeLoop<'a> {
 				};
 				self.numbers.next += 1;
 				self.live.counters.submitted();
-				self.recovery_due = false;
+				self.answered();
 				let consumer_there = self.encoded.send(context, packet);
 
 				// The encoder reads the frame after `submit` returns. Once it has, dropping the
@@ -639,9 +653,7 @@ impl<'a> EncodeLoop<'a> {
 			Err(e) => tracing::warn!("Failed to encode frame: {e}"),
 		}
 
-		if !self.key_frame_due {
-			self.last_frame_at = Instant::now();
-		}
+		self.last_frame_at = Instant::now();
 		self.has_encoded = true;
 		Ok(ControlFlow::Continue(()))
 	}
