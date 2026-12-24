@@ -1,3 +1,6 @@
+use std::task::{Context, Poll, ready};
+
+use tokio::sync::mpsc;
 use tokio_enet::PacketMode;
 
 use crate::session::stream::control::ControlMessageType;
@@ -63,6 +66,31 @@ impl FeedbackCommand {
 				packet
 			},
 		}
+	}
+}
+
+/// The messages that wait for a client.
+pub(crate) struct FeedbackQueue {
+	receiver: mpsc::Receiver<FeedbackCommand>,
+	/// The message that [`Self::poll_ready`] found.
+	next: Option<FeedbackCommand>,
+}
+
+impl FeedbackQueue {
+	pub fn new(receiver: mpsc::Receiver<FeedbackCommand>) -> Self {
+		Self { receiver, next: None }
+	}
+
+	/// Ready when a message waits, which stays in the queue.
+	pub fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+		if self.next.is_none() {
+			self.next = ready!(self.receiver.poll_recv(cx));
+		}
+		Poll::Ready(())
+	}
+
+	pub fn pop(&mut self) -> Option<FeedbackCommand> {
+		self.next.take().or_else(|| self.receiver.try_recv().ok())
 	}
 }
 
@@ -238,7 +266,36 @@ impl TriggerEffectCommand {
 
 #[cfg(test)]
 mod tests {
+	use std::future::poll_fn;
+	use std::time::Duration;
+
 	use super::*;
+
+	#[tokio::test]
+	async fn waiting_for_a_message_leaves_it_in_the_queue() {
+		let (sender, receiver) = mpsc::channel(4);
+		let mut queue = FeedbackQueue::new(receiver);
+		let empty = tokio::time::timeout(Duration::from_millis(5), poll_fn(|cx| queue.poll_ready(cx))).await;
+		assert!(empty.is_err());
+
+		let message = |kind| FeedbackCommand::Extension { kind, body: Vec::new() };
+		let send = async {
+			tokio::task::yield_now().await;
+			for kind in [1, 2] {
+				sender.send(message(kind)).await.unwrap();
+			}
+		};
+		let ready = tokio::time::timeout(Duration::from_secs(5), poll_fn(|cx| queue.poll_ready(cx)));
+		let (ready, ()) = tokio::join!(ready, send);
+		ready.expect("a new message did not wake the queue");
+		poll_fn(|cx| queue.poll_ready(cx)).await;
+
+		let mut kinds = Vec::new();
+		while let Some(FeedbackCommand::Extension { kind, .. }) = queue.pop() {
+			kinds.push(kind);
+		}
+		assert_eq!(kinds, [1, 2]);
+	}
 
 	#[test]
 	fn rumble_triggers_packet() {

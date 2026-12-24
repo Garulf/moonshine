@@ -5,11 +5,13 @@
 //! commands and so on) is in [`super::extension`].
 
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Instant;
 
 use tokio::sync::{mpsc, watch};
 use tokio_enet::{Host, Packet, PacketMode, PeerId, PeerState};
 
+use super::feedback::FeedbackQueue;
 use super::guests::{GuestLink, GuestMedia};
 use super::input::{InputHandler, pad_sound};
 use super::repeat_input::{INPUT_REPEAT_MESSAGE, RepeatInput};
@@ -48,7 +50,7 @@ pub(crate) struct Client {
 	hdr_due: bool,
 	/// What goes back to the client (rumble, lights, answers), and where that waits.
 	pub feedback_tx: mpsc::Sender<FeedbackCommand>,
-	feedback_rx: mpsc::Receiver<FeedbackCommand>,
+	feedback: FeedbackQueue,
 	pub input: Arc<InputHandler>,
 	/// Its input that it repeats until it is confirmed.
 	pub repeat_input: RepeatInput,
@@ -81,7 +83,7 @@ impl Client {
 			hdr_mode,
 			hdr_due: false,
 			feedback_tx,
-			feedback_rx,
+			feedback: FeedbackQueue::new(feedback_rx),
 			input,
 			repeat_input: RepeatInput::default(),
 			sound_peer: None,
@@ -105,7 +107,7 @@ impl Client {
 			hdr_due: false,
 			stream: StreamRequests::new(link.video.clone(), feedback_tx.clone(), None),
 			feedback_tx,
-			feedback_rx,
+			feedback: FeedbackQueue::new(feedback_rx),
 			input: link.input.clone(),
 			repeat_input: RepeatInput::default(),
 			sound_peer: None,
@@ -201,7 +203,7 @@ impl Client {
 		} else {
 			self.sound_peer = None;
 		}
-		while let Ok(command) = self.feedback_rx.try_recv() {
+		while let Some(command) = self.feedback.pop() {
 			if command.is_sound() && self.sound_peer != self.peer {
 				self.sound_peer = self.peer;
 				if let Some(peer) = self.peer.and_then(|id| host.peer_mut(id)) {
@@ -213,6 +215,11 @@ impl Client {
 			tracing::trace!("Control feedback for {}: {command:?}", self.name);
 			self.send(host, &command.as_packet(), command.mode());
 		}
+	}
+
+	/// Ready when a message waits for [`Self::send_feedback`].
+	pub(crate) fn poll_feedback(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+		self.feedback.poll_ready(cx)
 	}
 
 	/// When a confirmation of repeated input is due.

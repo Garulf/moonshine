@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use async_shutdown::ShutdownManager;
@@ -668,6 +669,9 @@ fn owner_connected(
 	owner.video.set_away(false);
 }
 
+/// The longest wait before the control loop looks for changes in the session that do not wake it.
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+
 #[allow(clippy::too_many_arguments)]
 async fn run_control_loop(
 	stream_timeout: u64,
@@ -786,13 +790,23 @@ async fn run_control_loop(
 		let wait = confirm_at.map_or(Duration::MAX, |at| {
 			at.saturating_duration_since(std::time::Instant::now())
 		});
-		// A pad's haptics come every 1 ms, and must not wait here.
-		let idle = Duration::from_millis(if input::pad_sound::is_playing() { 1 } else { 10 });
-		match host
-			.service(wait.min(idle))
-			.await
-			.map_err(|e| tracing::error!("Failure in enet host: {e}"))
-		{
+		// New feedback (rumble, a pad's haptics every 1 ms) interrupts the wait. That is safe:
+		// `service` then waits for a packet, or for room in the socket's send buffer, and ENet
+		// repeats what a full buffer loses.
+		let feedback = std::future::poll_fn(|cx| {
+			let mut clients = guests.values_mut().map(|guest| &mut guest.client).chain([&mut owner]);
+			if clients.any(|client| client.poll_feedback(cx).is_ready()) {
+				Poll::Ready(())
+			} else {
+				Poll::Pending
+			}
+		});
+		let serviced = tokio::select! {
+			biased;
+			serviced = host.service(wait.min(POLL_INTERVAL)) => serviced,
+			() = feedback => Ok(None),
+		};
+		match serviced.map_err(|e| tracing::error!("Failure in enet host: {e}")) {
 			Ok(Some(Event::Connect { peer_id, data })) => {
 				let ids = context.keys_rx.borrow().ids;
 				tracing::debug!(
