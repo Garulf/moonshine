@@ -69,6 +69,9 @@ impl Default for ControlStreamConfig {
 	}
 }
 
+/// Pause after a network error, so that one that stays doesn't keep a CPU core busy.
+const NETWORK_ERROR_PAUSE: Duration = Duration::from_millis(100);
+
 const ENCRYPTION_TAG_LENGTH: usize = 16;
 // Sequence number + tag + control message id.
 const MINIMUM_ENCRYPTED_LENGTH: usize = 4 + ENCRYPTION_TAG_LENGTH + 4;
@@ -193,6 +196,11 @@ impl<'a> ControlMessage<'a> {
 			ControlMessageType::LossStats => Ok(Self::LossStats),
 			ControlMessageType::FrameStats => Ok(Self::FrameStats),
 			ControlMessageType::InputData => {
+				if buffer.len() < 8 {
+					tracing::warn!("Expected an input event of at least 4 bytes, got {}.", buffer.len() - 4);
+					return Err(());
+				}
+
 				// Length of the input event, excluding the length itself.
 				let length = u32::from_be_bytes(buffer[4..8].try_into().unwrap());
 				if length as usize != buffer.len() - 8 {
@@ -528,6 +536,7 @@ async fn run_control_loop(
 	let mut sequence_number = 0u32;
 	let mut send_hdr_mode = false;
 	let mut audio_triggered = false;
+	let mut network_failing = false;
 	// Track which peer slot the client is connected to.
 	let mut connected_peer: Option<tokio_enet::PeerId> = None;
 
@@ -566,11 +575,17 @@ async fn run_control_loop(
 			sequence_number += 1;
 		}
 
-		match host
-			.service(Duration::from_millis(10))
-			.await
-			.map_err(|e| tracing::error!("Failure in enet host: {e}"))
+		// Neither a network error nor a stray packet may end the session, because the game ends
+		// with it. If the client is really gone, the timeout above stops the session.
+		let serviced = host.service(Duration::from_millis(10)).await;
+		if let Err(e) = &serviced
+			&& !network_failing
 		{
+			tracing::warn!("Control stream network error, waiting for it to pass: {e}");
+		}
+		network_failing = serviced.is_err();
+
+		match serviced {
 			Ok(Some(Event::Connect { peer_id, .. })) => {
 				connected_peer = Some(peer_id);
 			},
@@ -582,7 +597,7 @@ async fn run_control_loop(
 			Ok(Some(Event::Receive { ref packet, .. })) => {
 				let mut control_message = match ControlMessage::from_bytes(packet.data()) {
 					Ok(control_message) => control_message,
-					Err(()) => break,
+					Err(()) => continue,
 				};
 				tracing::trace!("Received control message: {control_message:?}");
 
@@ -655,7 +670,7 @@ async fn run_control_loop(
 				};
 			},
 			Ok(None) => (),
-			Err(_) => break,
+			Err(_) => tokio::time::sleep(NETWORK_ERROR_PAUSE).await,
 		}
 
 		// Send HDR mode notification after the host.service() match to avoid double mutable borrow.
@@ -717,10 +732,97 @@ async fn run_control_loop(
 mod tests {
 	use super::*;
 
+	#[tokio::test]
+	async fn a_stray_packet_does_not_end_the_session() {
+		let stop = ShutdownManager::new();
+		let loopback = "127.0.0.1:0".parse().unwrap();
+		let new_host = || {
+			Host::new(HostConfig {
+				address: Some(loopback),
+				peer_count: 1,
+				channel_limit: 0x30,
+				..Default::default()
+			})
+			.unwrap()
+		};
+		let host = new_host();
+		let address = host.local_addr().unwrap();
+		let input = InputHandler::new(
+			CompositorInput::new(1920, 1080),
+			stop.clone(),
+			GamepadConfig::default(),
+			"test".to_string(),
+		)
+		.unwrap();
+		let keys = watch::channel(crate::session::SessionKeyData {
+			remote_input_key: vec![0; 16],
+			remote_input_key_id: 0,
+		});
+		let hdr = watch::channel(HdrModeState {
+			enabled: false,
+			metadata: None,
+		});
+		let keepalive = KeepAlive::new();
+		tokio::spawn(run_control_loop(
+			60,
+			host,
+			VideoStreamHandle::for_tests(),
+			StartSignal::new(),
+			ControlStreamContext {
+				keys_rx: keys.1,
+				hdr: false,
+			},
+			Arc::new(input),
+			stop.clone(),
+			hdr.1,
+			keepalive.clone(),
+			Arc::new(AtomicBool::new(false)),
+		));
+
+		let mut client = new_host();
+		let peer = client.connect(address, 1, 0).unwrap();
+		tokio::time::timeout(Duration::from_secs(5), async {
+			while !matches!(
+				client.service(Duration::from_millis(10)).await,
+				Ok(Some(Event::Connect { .. }))
+			) {}
+		})
+		.await
+		.expect("client could not connect");
+
+		const QUIET: Duration = Duration::from_millis(500);
+		tokio::time::sleep(QUIET * 2).await;
+		let ping = [0x00, 0x02, 0x00, 0x00];
+		for data in [
+			&[0xff_u8, 0xff, 0x00, 0x00][..],
+			&[0x00][..],
+			&[0x06, 0x02, 0x00, 0x00][..],
+			&ping[..],
+		] {
+			let packet = Packet::new(data, PacketMode::ReliableSequenced);
+			client.peer_mut(peer).unwrap().send(0, packet).unwrap();
+		}
+		tokio::time::timeout(Duration::from_secs(5), async {
+			while keepalive.elapsed() >= QUIET {
+				let _ = client.service(Duration::from_millis(10)).await;
+			}
+		})
+		.await
+		.expect("the ping after the stray packets was not handled");
+		assert!(!stop.is_shutdown_triggered());
+		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
+	}
+
 	#[test]
 	fn a_bitrate_message_is_a_little_endian_number_of_kilobits() {
 		let message = ControlMessage::from_bytes(&[0x01, 0x5a, 0x04, 0x00, 0x20, 0x4e, 0x00, 0x00]);
 		assert!(matches!(message, Ok(ControlMessage::SetBitrate { total_kbps: 20_000 })));
+	}
+
+	#[test]
+	fn an_input_message_without_a_length_is_refused() {
+		assert!(ControlMessage::from_bytes(&[0x06, 0x02, 0x00, 0x00]).is_err());
+		assert!(ControlMessage::from_bytes(&[0x06, 0x02, 0x03, 0x00, 0x00, 0x00, 0x00]).is_err());
 	}
 
 	#[test]

@@ -935,6 +935,27 @@ fn spawn_handle_video_packets(
 }
 
 #[cfg(test)]
+impl VideoStreamHandle {
+	/// A handle to a stream that nothing sends or encodes.
+	pub(crate) fn for_tests() -> Self {
+		Self {
+			start: StartSignal::new(),
+			idr_tx: broadcast::channel(1).0,
+			invalidate_tx: broadcast::channel(1).0,
+			resume_pending: Arc::new(AtomicBool::new(false)),
+			sink: Arc::new(watch::channel(VideoSink::GameStream).0),
+			bitrate: Arc::new(watch::channel(0).0),
+			budget: BitrateBudget {
+				peak: 0,
+				fec_percentage: 0,
+				audio: 0,
+			},
+			client_bitrate: Arc::new(AtomicUsize::new(0)),
+		}
+	}
+}
+
+#[cfg(test)]
 mod tests {
 	use super::*;
 
