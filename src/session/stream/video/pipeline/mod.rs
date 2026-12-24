@@ -892,8 +892,7 @@ impl VideoPipelineInner {
 		sink: watch::Receiver<VideoSink>,
 	) -> (tokio::task::JoinHandle<()>, EncodedFrames) {
 		let ctx = &self.context;
-		let mut packetizer = Packetizer::new(ctx.encrypt_video, self.keys_rx.clone());
-		packetizer.warm_up(self.live.fec_percentage(), ctx.minimum_fec_packets);
+		let packetizer = Packetizer::new(ctx.encrypt_video, self.keys_rx.clone());
 		let in_flight = Arc::new(AtomicUsize::new(0));
 		// Sized just above the gate on `in_flight`, so it never blocks the producer: that gate
 		// governs admission, not the channel filling.

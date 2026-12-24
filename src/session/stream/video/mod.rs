@@ -16,6 +16,7 @@ use frame_hub::FrameHub;
 
 pub(crate) mod client_fec;
 pub(crate) mod congestion;
+mod fec;
 pub(crate) mod frame_hub;
 mod gf16;
 mod gso_socket;

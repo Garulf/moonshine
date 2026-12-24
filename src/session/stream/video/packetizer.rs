@@ -1,10 +1,9 @@
-use fec_rs::ReedSolomon;
-use std::collections::{HashMap, hash_map::Entry};
 use std::time::Instant;
 
 use crate::session::SessionKeysReceiver;
 use crate::session::stream::cipher::{Aead, Cipher};
 
+use crate::session::stream::video::fec::write_parity;
 use crate::session::stream::video::gf16;
 use crate::session::stream::video::shard_batch::{ShardBatch, ShardBuf};
 
@@ -158,7 +157,6 @@ pub(crate) fn frame_capacity(packet_size: usize, fec_percentage: u8) -> usize {
 }
 
 pub(crate) struct Packetizer {
-	fec_encoders: HashMap<(usize, usize), ReedSolomon>,
 	/// Watch channel for encryption keys — read eagerly per `packetize()` call.
 	keys_rx: SessionKeysReceiver,
 	/// Whether video encryption is enabled by the client.
@@ -179,7 +177,6 @@ pub(crate) struct Packetizer {
 impl Packetizer {
 	pub fn new(encrypt: bool, keys_rx: SessionKeysReceiver) -> Self {
 		Self {
-			fec_encoders: HashMap::new(),
 			keys_rx,
 			encrypt,
 			cipher: None,
@@ -221,21 +218,6 @@ impl Packetizer {
 			"Video encryption cipher updated for key_id={}: {cipher:?}",
 			self.last_key_id
 		);
-	}
-
-	/// Pre-create FEC encoders for all possible block sizes to avoid
-	/// expensive ReedSolomon matrix construction during frame processing.
-	/// Frames that need more than four blocks have larger blocks with less
-	/// parity, so every size that can carry parity is covered.
-	pub fn warm_up(&mut self, fec_percentage: u8, minimum_fec_packets: u32) {
-		for nr_data_shards in 1..MAX_SHARDS {
-			let (nr_parity_shards, _) = fec_parameters(nr_data_shards, fec_percentage, minimum_fec_packets);
-			if nr_parity_shards > 0 {
-				let _ = self.get_fec_encoder(nr_data_shards, nr_parity_shards);
-			}
-		}
-
-		tracing::debug!("FEC encoder cache warmed with {} entries.", self.fec_encoders.len());
 	}
 
 	/// Packetize an encoded frame into a batch of network-ready shards.
@@ -324,7 +306,6 @@ impl Packetizer {
 		let mut all_shards = ShardBatch::new(nr_data_shards + total_parity, prefix_size + requested_shard_size);
 		let total_alloc_us = t_alloc.elapsed().as_micros();
 		let mut total_data_write_us = 0u128;
-		let mut total_fec_encoder_us = 0u128;
 		let mut total_fec_compute_us = 0u128;
 		let mut total_fec_headers_us = 0u128;
 
@@ -334,14 +315,6 @@ impl Packetizer {
 			let total_shards = nr_data_shards + nr_parity_shards;
 			let mut shard_buf = all_shards.block_mut(offset, total_shards, prefix_size);
 			offset += total_shards;
-
-			let t_fec_encoder = Instant::now();
-			let encoder = if nr_parity_shards > 0 {
-				Some(self.get_fec_encoder(nr_data_shards, nr_parity_shards)?)
-			} else {
-				None
-			};
-			total_fec_encoder_us += t_fec_encoder.elapsed().as_micros();
 
 			tracing::trace!(
 				"Sending block {block_index} with {nr_data_shards} data shards and {nr_parity_shards} parity shards."
@@ -401,15 +374,13 @@ impl Packetizer {
 
 			total_data_write_us += t_data_write.elapsed().as_micros();
 
-			if let Some(encoder) = encoder {
+			if nr_parity_shards > 0 {
 				// Create FEC-compatible slice views into the flat buffer.
 				let mut fec_slices = shard_buf.as_fec_slices();
 
 				let t_fec_compute = Instant::now();
 
-				encoder
-					.encode(&mut fec_slices)
-					.map_err(|e| tracing::warn!("Failed to encode packet as FEC shards: {e}"))?;
+				write_parity(&mut fec_slices, nr_data_shards);
 
 				total_fec_compute_us += t_fec_compute.elapsed().as_micros();
 
@@ -445,7 +416,7 @@ impl Packetizer {
 
 		tracing::trace!("Finished sending frame {frame_number}.");
 		tracing::trace!(
-			"Packetize breakdown: alloc_us={total_alloc_us} data_write_us={total_data_write_us} fec_encoder_us={total_fec_encoder_us} fec_compute_us={total_fec_compute_us} fec_headers_us={total_fec_headers_us}",
+			"Packetize breakdown: alloc_us={total_alloc_us} data_write_us={total_data_write_us} fec_compute_us={total_fec_compute_us} fec_headers_us={total_fec_headers_us}",
 		);
 
 		Ok(all_shards)
@@ -589,25 +560,6 @@ impl Packetizer {
 			prefix[16..32].copy_from_slice(&tag);
 		}
 		Ok(())
-	}
-
-	fn get_fec_encoder(&mut self, nr_data_shards: usize, nr_parity_shards: usize) -> Result<&mut ReedSolomon, ()> {
-		Ok(match self.fec_encoders.entry((nr_data_shards, nr_parity_shards)) {
-			Entry::Occupied(e) => {
-				tracing::trace!("Found a FEC encoder for this combination of shards.");
-				e.into_mut()
-			},
-			Entry::Vacant(e) => {
-				tracing::trace!("No FEC encoder for this combination of shards, creating a new one.");
-				let encoder = e.insert(
-					ReedSolomon::new(nr_data_shards, nr_parity_shards)
-						.map_err(|e| tracing::warn!("Couldn't create error correction encoder: {e}"))?,
-				);
-				tracing::trace!("Finished preparing FEC encoder.");
-
-				encoder
-			},
-		})
 	}
 }
 

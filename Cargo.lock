@@ -2578,6 +2578,7 @@ dependencies = [
  "pixelforge-ash",
  "qrcode",
  "quinn-udp 0.6.1",
+ "rayon",
  "rcgen",
  "reed-solomon-simd",
  "rsa",
