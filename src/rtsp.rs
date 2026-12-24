@@ -175,6 +175,8 @@ impl RtspServer {
 			"a=x-ss-general.encryptionSupported:{}\n",
 			self.encryption_flags_supported()
 		));
+		// Not part of GameStream: the client may send `SetBitrate` control messages.
+		result.push_str("a=x-ow-video.liveBitrate:1\n");
 		result.push_str("sprop-parameter-sets=AAAAAU\n");
 		result.push_str("a=x-nv-video[0].refPicInvalidation:1\n");
 		result.push_str("a=rtpmap:98 AV1/90000\n");

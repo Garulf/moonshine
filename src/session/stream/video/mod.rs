@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_shutdown::ShutdownManager;
 use serde::{Deserialize, Serialize};
@@ -181,6 +181,31 @@ impl Default for VideoStreamConfig {
 			send_buffer_size: 0,
 			rate_control: RateControlMode::default(),
 		}
+	}
+}
+
+/// The lowest video bitrate a client can ask for while streaming, in bits per second.
+const MIN_LIVE_BITRATE: usize = 500_000;
+
+/// How a running stream's bitrate may change.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BitrateBudget {
+	/// The video bitrate the encoder was made with, in bits per second. It cannot go higher.
+	pub peak: usize,
+	pub fec_percentage: u8,
+	/// The audio bitrate in bits per second.
+	pub audio: usize,
+}
+
+impl BitrateBudget {
+	/// The video bitrate that keeps the whole stream within `total` bits per second, as far as the
+	/// encoder allows.
+	fn video_bitrate(&self, total: usize) -> usize {
+		self.within_encoder_limits(video_bitrate_within(total, self.fec_percentage, self.audio))
+	}
+
+	fn within_encoder_limits(&self, bitrate: usize) -> usize {
+		bitrate.max(MIN_LIVE_BITRATE).min(self.peak)
 	}
 }
 
@@ -545,6 +570,11 @@ pub(crate) struct VideoStreamHandle {
 	resume_pending: Arc<AtomicBool>,
 	/// Where the frames go.
 	sink: Arc<watch::Sender<VideoSink>>,
+	/// The video bitrate the encoder should use, in bits per second.
+	bitrate: Arc<watch::Sender<usize>>,
+	budget: BitrateBudget,
+	/// The video bitrate the client asked for when it joined, in bits per second.
+	client_bitrate: Arc<AtomicUsize>,
 }
 
 impl VideoStreamHandle {
@@ -566,6 +596,28 @@ impl VideoStreamHandle {
 	/// reference survives — much cheaper than always re-sending a keyframe.
 	pub fn invalidate_reference_frames(&self, first: u32, last: u32) {
 		let _ = self.invalidate_tx.send((first, last));
+	}
+
+	/// Keep the whole stream within `total` bits per second from the next frame on.
+	pub fn set_bitrate(&self, total: usize) {
+		self.change_bitrate(self.budget.video_bitrate(total));
+	}
+
+	/// Remember what a client that joins a running stream asked for, as video bits per second.
+	pub fn set_client_bitrate(&self, bitrate: usize) {
+		self.client_bitrate
+			.store(self.budget.within_encoder_limits(bitrate), Ordering::Relaxed);
+	}
+
+	/// Encode at the bitrate the client joined with. The encoder outlives its clients, so it may
+	/// still be at one that another client set.
+	pub fn use_client_bitrate(&self) {
+		self.change_bitrate(self.client_bitrate.load(Ordering::Relaxed));
+	}
+
+	fn change_bitrate(&self, bitrate: usize) {
+		self.bitrate
+			.send_if_modified(|current| std::mem::replace(current, bitrate) != bitrate);
 	}
 
 	/// Reset the stream's frame/sequence counters for a resuming client.
@@ -592,6 +644,9 @@ impl VideoStreamHandle {
 	pub fn set_sink(&self, sink: VideoSink) {
 		if matches!(sink, VideoSink::GameStream) {
 			self.request_reset();
+		} else {
+			self.set_client_bitrate(self.budget.peak);
+			self.use_client_bitrate();
 		}
 		self.sink.send_replace(sink);
 	}
@@ -640,6 +695,7 @@ impl VideoStream {
 		self,
 		config: VideoStreamConfig,
 		context: VideoStreamContext,
+		audio_bitrate: usize,
 		keys_rx: SessionKeysReceiver,
 		stop: ShutdownManager<SessionShutdownReason>,
 	) -> Result<VideoStreamHandle, ()> {
@@ -691,6 +747,13 @@ impl VideoStream {
 
 		let (sink_tx, sink_rx) = watch::channel(VideoSink::GameStream);
 
+		let budget = BitrateBudget {
+			peak: context.bitrate,
+			fec_percentage: config.fec_percentage,
+			audio: audio_bitrate,
+		};
+		let (bitrate_tx, bitrate_rx) = watch::channel(budget.peak);
+
 		// Spawn packet handler — gated behind start.
 		spawn_handle_video_packets(
 			packet_rx,
@@ -719,6 +782,7 @@ impl VideoStream {
 			start.waiter(),
 			stats_tx,
 			sink_rx,
+			bitrate_rx,
 		)
 		.map_err(|()| tracing::error!("Failed to create video pipeline"))?;
 
@@ -728,6 +792,9 @@ impl VideoStream {
 			invalidate_tx,
 			resume_pending,
 			sink: Arc::new(sink_tx),
+			bitrate: Arc::new(bitrate_tx),
+			budget,
+			client_bitrate: Arc::new(AtomicUsize::new(budget.peak)),
 		})
 	}
 }
@@ -942,6 +1009,82 @@ mod tests {
 		assert_eq!(keyframe_burst_bytes(80_000_000, 120), 83_333 * KEYFRAME_BURST_FRAMES);
 		// A zero frame rate doesn't divide by zero.
 		assert_eq!(keyframe_burst_bytes(8_000, 0), 1_000 * KEYFRAME_BURST_FRAMES);
+	}
+
+	/// A handle to a stream made for 40 Mb/s with 40% FEC, and what its encoder is told.
+	fn live_bitrate_handle() -> (VideoStreamHandle, watch::Receiver<usize>) {
+		let budget = BitrateBudget {
+			peak: video_bitrate_within(40_000_000, 40, 96_000),
+			fec_percentage: 40,
+			audio: 96_000,
+		};
+		let (bitrate, bitrate_rx) = watch::channel(budget.peak);
+		let handle = VideoStreamHandle {
+			start: StartSignal::new(),
+			idr_tx: broadcast::channel(1).0,
+			invalidate_tx: broadcast::channel(1).0,
+			resume_pending: Arc::new(AtomicBool::new(false)),
+			sink: Arc::new(watch::channel(VideoSink::GameStream).0),
+			bitrate: Arc::new(bitrate),
+			budget,
+			client_bitrate: Arc::new(AtomicUsize::new(budget.peak)),
+		};
+		(handle, bitrate_rx)
+	}
+
+	#[test]
+	fn a_live_bitrate_leaves_room_for_fec_audio_and_overhead() {
+		let (handle, mut bitrate) = live_bitrate_handle();
+		assert!(!bitrate.has_changed().unwrap());
+		handle.set_bitrate(20_000_000);
+		assert!(bitrate.has_changed().unwrap());
+		assert_eq!(*bitrate.borrow_and_update(), 11_404_000);
+	}
+
+	#[test]
+	fn a_live_bitrate_stays_within_what_the_encoder_takes() {
+		let (handle, bitrate) = live_bitrate_handle();
+		handle.set_bitrate(80_000_000);
+		assert_eq!(*bitrate.borrow(), 23_404_000);
+		handle.set_bitrate(0);
+		assert_eq!(*bitrate.borrow(), MIN_LIVE_BITRATE);
+		handle.set_bitrate(u32::MAX as usize * 1_000);
+		assert_eq!(*bitrate.borrow(), 23_404_000);
+	}
+
+	#[test]
+	fn the_encoder_gets_only_the_newest_bitrate() {
+		let (handle, mut bitrate) = live_bitrate_handle();
+		handle.set_bitrate(20_000_000);
+		handle.set_bitrate(10_000_000);
+		assert_eq!(*bitrate.borrow_and_update(), 5_404_000);
+		assert!(!bitrate.has_changed().unwrap());
+		handle.set_bitrate(10_000_000);
+		assert!(!bitrate.has_changed().unwrap());
+	}
+
+	#[test]
+	fn a_client_that_joins_gets_the_bitrate_it_asked_for() {
+		let (handle, bitrate) = live_bitrate_handle();
+		handle.set_bitrate(10_000_000);
+		handle.use_client_bitrate();
+		assert_eq!(*bitrate.borrow(), 23_404_000);
+
+		handle.set_client_bitrate(5_404_000);
+		handle.use_client_bitrate();
+		assert_eq!(*bitrate.borrow(), 5_404_000);
+
+		handle.set_client_bitrate(80_000_000);
+		handle.use_client_bitrate();
+		assert_eq!(*bitrate.borrow(), 23_404_000);
+	}
+
+	#[test]
+	fn a_browser_gets_the_full_bitrate() {
+		let (handle, bitrate) = live_bitrate_handle();
+		handle.set_bitrate(10_000_000);
+		handle.set_sink(VideoSink::Browser(mpsc::channel(1).0));
+		assert_eq!(*bitrate.borrow(), 23_404_000);
 	}
 
 	fn paced_config(send_rate_mbps: u32) -> VideoStreamConfig {

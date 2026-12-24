@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use pixelforge::pyrowave::{PyroWaveChroma, PyroWaveColor, PyroWaveConfig, PyroWaveEncoder, PyroWavePlaneFormat};
 use pixelforge::{
-	ColorRange, Conversion, EncodeFuture, Encoder, Frame, PixelForgeError, Source, StreamColor, VideoContext,
+	ColorRange, Conversion, EncodeFuture, Encoder, Frame, PixelForgeError, RateControl, Source, StreamColor,
+	VideoContext,
 };
 
 /// The encoder of a stream.
@@ -48,6 +49,15 @@ impl StreamEncoder {
 		match self {
 			Self::Video(encoder) => Some(encoder.conversion()),
 			Self::PyroWave(_) => None,
+		}
+	}
+
+	/// Change the bitrate from the next frame on, with no key frame. PyroWave keeps its own: only
+	/// browsers use it, and they do not ask.
+	pub fn set_rate_control(&mut self, rate_control: RateControl) -> Result<(), PixelForgeError> {
+		match self {
+			Self::Video(encoder) => encoder.set_rate_control(rate_control),
+			Self::PyroWave(_) => Ok(()),
 		}
 	}
 

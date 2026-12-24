@@ -90,6 +90,8 @@ enum ControlMessageType {
 	SetMotionEvent = 0x5501,
 	SetRgbLed = 0x5502,
 	SetTriggerEffect = 0x5503,
+	/// Not part of GameStream; announced as `x-ow-video.liveBitrate` in the RTSP description.
+	SetBitrate = 0x5a01,
 }
 
 impl TryFrom<u16> for ControlMessageType {
@@ -112,6 +114,7 @@ impl TryFrom<u16> for ControlMessageType {
 			x if x == Self::SetMotionEvent as u16 => Ok(Self::SetMotionEvent),
 			x if x == Self::SetRgbLed as u16 => Ok(Self::SetRgbLed),
 			x if x == Self::SetTriggerEffect as u16 => Ok(Self::SetTriggerEffect),
+			x if x == Self::SetBitrate as u16 => Ok(Self::SetBitrate),
 			_ => Err(()),
 		}
 	}
@@ -134,6 +137,7 @@ enum ControlMessage<'a> {
 	SetMotionEvent,
 	SetRgbLed,
 	SetTriggerEffect,
+	SetBitrate { total_kbps: u32 },
 }
 
 impl<'a> ControlMessage<'a> {
@@ -224,6 +228,14 @@ impl<'a> ControlMessage<'a> {
 			ControlMessageType::SetMotionEvent => Ok(Self::SetMotionEvent),
 			ControlMessageType::SetRgbLed => Ok(Self::SetRgbLed),
 			ControlMessageType::SetTriggerEffect => Ok(Self::SetTriggerEffect),
+			ControlMessageType::SetBitrate => {
+				let total_kbps = buffer[4..]
+					.try_into()
+					.map_err(|_| tracing::warn!("Expected a bitrate of 4 bytes, got {}.", buffer.len() - 4))?;
+				Ok(Self::SetBitrate {
+					total_kbps: u32::from_le_bytes(total_kbps),
+				})
+			},
 		}
 	}
 }
@@ -616,7 +628,11 @@ async fn run_control_loop(
 					ControlMessage::InvalidateReferenceFrames { first, last } => {
 						video_handle.invalidate_reference_frames(first, last);
 					},
+					ControlMessage::SetBitrate { total_kbps } => {
+						video_handle.set_bitrate(total_kbps as usize * 1_000);
+					},
 					ControlMessage::StartB => {
+						video_handle.use_client_bitrate();
 						video_handle.trigger();
 						if !audio_triggered {
 							audio_trigger.trigger();
@@ -695,4 +711,21 @@ async fn run_control_loop(
 	// returns. Without this, the next session's control stream may
 	// fail to bind to the same port.
 	drop(host);
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_bitrate_message_is_a_little_endian_number_of_kilobits() {
+		let message = ControlMessage::from_bytes(&[0x01, 0x5a, 0x04, 0x00, 0x20, 0x4e, 0x00, 0x00]);
+		assert!(matches!(message, Ok(ControlMessage::SetBitrate { total_kbps: 20_000 })));
+	}
+
+	#[test]
+	fn a_bitrate_message_of_the_wrong_size_is_refused() {
+		assert!(ControlMessage::from_bytes(&[0x01, 0x5a, 0x02, 0x00, 0x20, 0x4e]).is_err());
+		assert!(ControlMessage::from_bytes(&[0x01, 0x5a, 0x05, 0x00, 0x20, 0x4e, 0x00, 0x00, 0x00]).is_err());
+	}
 }

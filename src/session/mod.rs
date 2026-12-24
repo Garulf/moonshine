@@ -319,7 +319,13 @@ impl LaunchedSession {
 
 		// Start video stream — gated, returns VideoStreamHandle.
 		let video_handle = video_stream
-			.start(video_config, video_ctx, keys_rx.clone(), stop.clone())
+			.start(
+				video_config,
+				video_ctx,
+				audio_layout.bitrate as usize,
+				keys_rx.clone(),
+				stop.clone(),
+			)
 			.map_err(|()| tracing::error!("Failed to start video stream"))?;
 
 		// Start audio stream — gated, returns its StartSignal.
@@ -471,6 +477,11 @@ impl ActiveSession {
 		];
 		let differences: Vec<String> = differences.into_iter().flatten().collect();
 		(!differences.is_empty()).then(|| differences.join(", "))
+	}
+
+	/// Remember the video bitrate a resuming client asked for, until it starts its stream.
+	pub(crate) fn set_client_bitrate(&self, bitrate: usize) {
+		self.video_handle.set_client_bitrate(bitrate);
 	}
 
 	/// Arm a video stream reset (frame counters + forced IDR) for a resuming client.

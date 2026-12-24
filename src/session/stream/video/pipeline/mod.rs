@@ -600,6 +600,17 @@ async fn run_packet_consumer(
 	}
 }
 
+fn rate_control(mode: RateControlMode, bitrate: usize) -> RateControl {
+	let bitrate = bitrate as u32;
+	match mode {
+		RateControlMode::Cbr => RateControl::Cbr { bitrate },
+		RateControlMode::Vbr => RateControl::Vbr {
+			target: bitrate,
+			max: bitrate,
+		},
+	}
+}
+
 impl VideoPipeline {
 	#[allow(clippy::too_many_arguments)]
 	pub fn new(
@@ -618,6 +629,7 @@ impl VideoPipeline {
 		start: StartWaiter,
 		stats_tx: StatsSender,
 		sink: watch::Receiver<VideoSink>,
+		bitrate: watch::Receiver<usize>,
 	) -> Result<Self, ()> {
 		tracing::debug!("Initializing video pipeline.");
 
@@ -649,6 +661,7 @@ impl VideoPipeline {
 					start,
 					stats_tx,
 					sink,
+					bitrate,
 				);
 			})
 			.map_err(|e| tracing::error!("Failed to start video pipeline thread: {e}"))?;
@@ -689,6 +702,7 @@ impl VideoPipelineInner {
 		mut start: StartWaiter,
 		stats_tx: StatsSender,
 		sink: watch::Receiver<VideoSink>,
+		bitrate: watch::Receiver<usize>,
 	) {
 		tracing::debug!("Starting video pipeline.");
 
@@ -737,6 +751,7 @@ impl VideoPipelineInner {
 			hdr_metadata_tx,
 			stats_tx,
 			sink,
+			bitrate,
 		) {
 			tracing::error!("Video encoding loop failed: {e}");
 		}
@@ -791,15 +806,7 @@ impl VideoPipelineInner {
 		.with_source(Source::Rgb(RgbSource::new(RgbFormat::BGRx, source)))
 		.with_color(color)
 		// The 1-frame VBV below caps every frame either way.
-		.with_rate_control(match self.config.rate_control {
-			RateControlMode::Cbr => RateControl::Cbr {
-				bitrate: ctx.bitrate as u32,
-			},
-			RateControlMode::Vbr => RateControl::Vbr {
-				target: ctx.bitrate as u32,
-				max: ctx.bitrate as u32,
-			},
-		})
+		.with_rate_control(rate_control(self.config.rate_control, ctx.bitrate))
 		.with_frame_rate(ctx.fps, 1)
 		.with_gop_size(0) // Infinite GOP, we'll request IDR frames manually
 		.with_max_reference_frames(ctx.max_reference_frames)
@@ -869,6 +876,7 @@ impl VideoPipelineInner {
 		hdr_metadata_tx: watch::Sender<HdrModeState>,
 		stats_tx: StatsSender,
 		sink: watch::Receiver<VideoSink>,
+		mut bitrate: watch::Receiver<usize>,
 	) -> Result<(), String> {
 		let ctx = &self.context;
 
@@ -1045,6 +1053,14 @@ impl VideoPipelineInner {
 						pending_idr = true;
 					},
 					Err(broadcast::error::TryRecvError::Closed | broadcast::error::TryRecvError::Empty) => break,
+				}
+			}
+
+			if bitrate.has_changed().unwrap_or(false) {
+				let bitrate = *bitrate.borrow_and_update();
+				match encoder.set_rate_control(rate_control(self.config.rate_control, bitrate)) {
+					Ok(()) => tracing::info!("Encoding video at {} kb/s from now on.", bitrate / 1_000),
+					Err(e) => tracing::warn!("Failed to change the video bitrate to {} kb/s: {e}", bitrate / 1_000),
 				}
 			}
 

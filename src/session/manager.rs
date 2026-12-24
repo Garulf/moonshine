@@ -328,7 +328,8 @@ impl SessionManager {
 				// Client is resuming an already-running session (reconnect). The video,
 				// audio, and control streams are still running and re-learn the client's
 				// address from its PINGs (with refreshed keys via `/resume`), so there is
-				// nothing to rebuild — accept the re-ANNOUNCE without storing new contexts,
+				// nothing to rebuild — accept the re-ANNOUNCE without storing new contexts
+				// (only the bitrate, which can change),
 				// unless the client wants a stream that the running one is not.
 				if let Some(mismatch) = active.resume_mismatch(&video_stream_context, &audio_stream_context) {
 					tracing::warn!(
@@ -336,6 +337,7 @@ impl SessionManager {
 					);
 					return Err(());
 				}
+				active.set_client_bitrate(video_stream_context.bitrate);
 				tracing::info!("Resuming active session: accepting RTSP ANNOUNCE from reconnecting client.");
 				Ok(())
 			},
