@@ -13,6 +13,7 @@ use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::{StartSignal, StartWaiter};
 
 mod gso_socket;
+mod pacer;
 mod packetizer;
 mod pipeline;
 mod shard_batch;
@@ -57,6 +58,22 @@ pub struct VideoStreamConfig {
 
 	/// What percentage of data packets should be parity packets.
 	pub fec_percentage: u8,
+
+	/// Rate at which video packets are sent, in megabits per second.
+	///
+	/// `0` sends each frame as fast as the network card can, which can overflow
+	/// the buffers of a slower link on the way to the client, such as Wi-Fi. A
+	/// non-zero value spreads the packets of a frame out to this rate instead,
+	/// counting the FEC packets and the Ethernet, IP and UDP headers. A frame
+	/// takes longer to send at a lower rate: 75 kB, a full frame of a 40 Mb/s
+	/// stream at 60 fps, takes 12 ms at 50 Mb/s.
+	///
+	/// Keyframes are sent at the same rate. The frames after a large one wait
+	/// for it, and when more than a few wait, new captures are dropped before
+	/// they are encoded. A rate that is too low for the stream's bitrate is
+	/// raised to what the stream needs. Streams to a browser are not affected.
+	#[serde(default)]
+	pub send_rate_mbps: u32,
 
 	/// Whether to enable video stream encryption (AES-128-GCM).
 	#[serde(default)]
@@ -157,6 +174,7 @@ impl Default for VideoStreamConfig {
 		Self {
 			port: 47998,
 			fec_percentage: 20,
+			send_rate_mbps: 0,
 			encrypt: false,
 			log_frame_spikes: false,
 			max_packet_size: 0,
@@ -180,6 +198,29 @@ pub fn video_bitrate_within(configured: usize, fec_percentage: u8, audio_bitrate
 	bitrate -= (audio_bitrate as u64).min(bitrate / 5);
 	bitrate -= 500_000.min(bitrate / 10);
 	bitrate as usize
+}
+
+/// The rate to send video packets at, in bits per second, or `None` to send them
+/// without pacing. `bitrate` is the encoder's, in bits per second.
+///
+/// `send_rate_mbps` holds for every client, so one that is too low for this
+/// stream is raised instead of making the stream drop frames all the time.
+fn pacing_rate(config: &VideoStreamConfig, bitrate: usize) -> Option<u64> {
+	if config.send_rate_mbps == 0 {
+		return None;
+	}
+	let configured = u64::from(config.send_rate_mbps) * 1_000_000;
+	let with_fec = bitrate as u64 * (100 + u64::from(config.fec_percentage)) / 100;
+	// A quarter more covers the packet headers and lets frames behind a large one catch up.
+	let needed = with_fec * 5 / 4;
+	if configured < needed {
+		tracing::warn!(
+			"send_rate_mbps {} is too low for this stream, sending at {} kb/s instead.",
+			config.send_rate_mbps,
+			needed / 1_000
+		);
+	}
+	Some(configured.max(needed))
 }
 
 /// Average frames a keyframe burst spans, FEC included, for sizing the
@@ -603,7 +644,7 @@ impl VideoStream {
 		stop: ShutdownManager<SessionShutdownReason>,
 	) -> Result<VideoStreamHandle, ()> {
 		let Self {
-			socket,
+			mut socket,
 			frames,
 			gpu,
 			hdr_metadata_tx,
@@ -621,6 +662,13 @@ impl VideoStream {
 			socket.grow_send_buffer(keyframe_burst_bytes(context.bitrate, context.fps));
 		} else {
 			socket.set_send_buffer(config.send_buffer_size);
+		}
+
+		if let Some(rate) = pacing_rate(&config, context.bitrate) {
+			socket
+				.set_pacing(rate)
+				.map_err(|e| tracing::error!("Failed to set up video packet pacing: {e}"))?;
+			tracing::info!("Sending video packets at {} kb/s.", rate / 1_000);
 		}
 
 		// Gate for pipeline + packet handler.
@@ -686,7 +734,7 @@ impl VideoStream {
 
 fn spawn_handle_video_packets(
 	mut packet_rx: mpsc::Receiver<PacketBatch>,
-	socket: UdpGsoSocket,
+	mut socket: UdpGsoSocket,
 	mut start: StartWaiter,
 	reset_tx: broadcast::Sender<u32>,
 	resume_pending: Arc<AtomicBool>,
@@ -728,8 +776,8 @@ fn spawn_handle_video_packets(
 					match batch {
 						Ok(Some(batch)) => {
 							// Taking the batch frees its frame's in-flight slot, so a slow
-							// send doesn't hold back encoding; a stall still fills the
-							// slots with the batches queued behind it.
+							// or paced send doesn't hold back encoding; falling behind
+							// still fills the slots with the batches queued behind it.
 							let (epoch, payload) = batch.into_parts();
 							// Frames from before a reset would reach the new client with old
 							// frame numbers, making it drop the reset frames as stale.
@@ -894,6 +942,115 @@ mod tests {
 		assert_eq!(keyframe_burst_bytes(80_000_000, 120), 83_333 * KEYFRAME_BURST_FRAMES);
 		// A zero frame rate doesn't divide by zero.
 		assert_eq!(keyframe_burst_bytes(8_000, 0), 1_000 * KEYFRAME_BURST_FRAMES);
+	}
+
+	fn paced_config(send_rate_mbps: u32) -> VideoStreamConfig {
+		VideoStreamConfig {
+			fec_percentage: 40,
+			send_rate_mbps,
+			..Default::default()
+		}
+	}
+
+	#[test]
+	fn send_rate_is_read_from_the_config_file() {
+		let config: crate::config::Config = toml::from_str("[stream.video]\nsend_rate_mbps = 50\n").unwrap();
+		assert_eq!(config.stream.video.send_rate_mbps, 50);
+		assert_eq!(pacing_rate(&config.stream.video, 20_000_000), Some(50_000_000));
+	}
+
+	#[test]
+	fn video_is_not_paced_by_default() {
+		let config: crate::config::Config = toml::from_str("[stream.video]\nfec_percentage = 40\n").unwrap();
+		assert_eq!(config.stream.video.send_rate_mbps, 0);
+		assert_eq!(pacing_rate(&config.stream.video, 20_000_000), None);
+	}
+
+	#[test]
+	fn send_rate_is_raised_to_what_the_stream_needs() {
+		// 20 Mb/s with 40% FEC is 28 Mb/s, and a quarter more for headers and catching up.
+		assert_eq!(pacing_rate(&paced_config(10), 20_000_000), Some(35_000_000));
+		assert_eq!(pacing_rate(&paced_config(35), 20_000_000), Some(35_000_000));
+		assert_eq!(pacing_rate(&paced_config(36), 20_000_000), Some(36_000_000));
+	}
+
+	/// A started packet handler that paces at `rate`, and its client.
+	async fn paced_handler(
+		rate: u64,
+	) -> (
+		mpsc::Sender<PacketBatch>,
+		tokio::net::UdpSocket,
+		ShutdownManager<SessionShutdownReason>,
+	) {
+		let mut socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
+		socket.set_pacing(rate).unwrap();
+		let address = socket.local_addr().unwrap();
+		let (packet_tx, packet_rx) = mpsc::channel(MAX_FRAMES_IN_FLIGHT);
+		let start = StartSignal::new();
+		let stop = ShutdownManager::new();
+		spawn_handle_video_packets(
+			packet_rx,
+			socket,
+			start.waiter(),
+			broadcast::channel(1).0,
+			Arc::new(AtomicBool::new(false)),
+			stop.clone(),
+			watch::channel(VideoSink::GameStream).1,
+		);
+		let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+		client.send_to(b"PING", address).await.unwrap();
+		start.trigger();
+		tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+		(packet_tx, client, stop)
+	}
+
+	#[tokio::test]
+	async fn paced_frames_queue_up_to_the_in_flight_limit() {
+		use std::sync::atomic::AtomicUsize;
+
+		let (packet_tx, client, _stop) = paced_handler(8_000_000).await;
+		let in_flight = Arc::new(AtomicUsize::new(0));
+
+		// A frame that takes half a second to send.
+		packet_tx
+			.try_send(PacketBatch::with_shards(500, 1000, &in_flight))
+			.unwrap();
+		let mut buf = [0; 2000];
+		client.recv_from(&mut buf).await.unwrap();
+		assert_eq!(in_flight.load(Ordering::Relaxed), 0);
+
+		// The frames behind it keep their slots, so the encoding thread drops captures.
+		for _ in 0..MAX_FRAMES_IN_FLIGHT {
+			packet_tx.try_send(PacketBatch::holding_slot(&in_flight)).unwrap();
+		}
+		tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+		assert_eq!(in_flight.load(Ordering::Relaxed), MAX_FRAMES_IN_FLIGHT);
+
+		// They are sent once the large frame is.
+		tokio::time::timeout(std::time::Duration::from_secs(5), async {
+			while in_flight.load(Ordering::Relaxed) > 0 {
+				tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+			}
+		})
+		.await
+		.expect("sender kept in-flight slots after the paced frame");
+	}
+
+	#[tokio::test]
+	async fn shutdown_interrupts_a_paced_frame() {
+		let (packet_tx, client, stop) = paced_handler(8_000_000).await;
+
+		// A frame that takes 10 s to send.
+		packet_tx
+			.try_send(PacketBatch::with_shards(10_000, 1000, &Default::default()))
+			.unwrap();
+		let mut buf = [0; 2000];
+		client.recv_from(&mut buf).await.unwrap();
+
+		stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown).unwrap();
+		tokio::time::timeout(std::time::Duration::from_secs(1), packet_tx.closed())
+			.await
+			.expect("packet handler kept sending after shutdown");
 	}
 
 	#[test]
