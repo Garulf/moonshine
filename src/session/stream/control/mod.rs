@@ -122,6 +122,9 @@ impl Default for ControlStreamConfig {
 	}
 }
 
+/// Pause after a network error, so that one that stays doesn't keep a CPU core busy.
+const NETWORK_ERROR_PAUSE: Duration = Duration::from_millis(100);
+
 const ENCRYPTION_TAG_LENGTH: usize = 16;
 // Sequence number + tag + control message id.
 const MINIMUM_ENCRYPTED_LENGTH: usize = 4 + ENCRYPTION_TAG_LENGTH + 4;
@@ -724,6 +727,7 @@ async fn run_control_loop(
 	let mut unproven: HashSet<tokio_enet::PeerId> = HashSet::new();
 	// The guests' peers.
 	let mut guests = ConnectedGuests::new();
+	let mut network_failing = false;
 
 	while !stop_session_manager.is_shutdown_triggered() {
 		// Stop when nobody streams any more, or the owner's device stayed away too long.
@@ -806,7 +810,16 @@ async fn run_control_loop(
 			serviced = host.service(wait.min(POLL_INTERVAL)) => serviced,
 			() = feedback => Ok(None),
 		};
-		match serviced.map_err(|e| tracing::error!("Failure in enet host: {e}")) {
+		// A network error may not end the session, because the game ends with it. If the client is
+		// really gone, the timeout above stops the session.
+		if let Err(e) = &serviced
+			&& !network_failing
+		{
+			tracing::warn!("Control stream network error, waiting for it to pass: {e}");
+		}
+		network_failing = serviced.is_err();
+
+		match serviced {
 			Ok(Some(Event::Connect { peer_id, data })) => {
 				let ids = context.keys_rx.borrow().ids;
 				tracing::debug!(
@@ -945,7 +958,7 @@ async fn run_control_loop(
 				};
 			},
 			Ok(None) => (),
-			Err(_) => break,
+			Err(_) => tokio::time::sleep(NETWORK_ERROR_PAUSE).await,
 		}
 	}
 
@@ -970,7 +983,172 @@ async fn run_control_loop(
 
 #[cfg(test)]
 mod tests {
+	use std::sync::atomic::AtomicU32;
+
+	use tokio_enet::Packet;
+
 	use super::*;
+	use crate::clients::Permissions;
+
+	/// A running control loop and what the session keeps of it.
+	struct TestStream {
+		address: SocketAddr,
+		keys: watch::Sender<SessionKeyData>,
+		keepalive: KeepAlive,
+		stop: ShutdownManager<SessionShutdownReason>,
+	}
+
+	impl TestStream {
+		fn start() -> Self {
+			let stop = ShutdownManager::new();
+			let host = new_host();
+			let address = host.local_addr().unwrap();
+			let input = InputHandler::new(
+				CompositorInput::new(1920, 1080),
+				stop.clone(),
+				GamepadConfig::default(),
+				"test".to_string(),
+				Arc::new(AtomicU32::new(Permissions::SESSION)),
+				Vec::new(),
+			);
+			let input = Arc::new(input.unwrap());
+			let (keys, keys_rx) = watch::channel(SessionKeyData::new(vec![0; 16], 0));
+			let keepalive = KeepAlive::new();
+			tokio::spawn(run_control_loop(
+				60,
+				0,
+				host,
+				VideoStreamHandle::for_tests(),
+				StartSignal::new(),
+				ControlStreamContext {
+					keys_rx,
+					hdr: false,
+					capture_timing: false,
+					launch_curtain: Arc::new(launch_curtain::LaunchCurtain::new(false, Instant::now())),
+					display_luminance: None,
+					sandbox_root: None,
+					usb: None,
+				},
+				input,
+				stop.clone(),
+				watch::channel(HdrModeState::new(false)).1,
+				keepalive.clone(),
+				Arc::new(AtomicBool::new(false)),
+				GuestLinks::default(),
+				Vec::new(),
+				None,
+				None,
+			));
+			Self {
+				address,
+				keys,
+				keepalive,
+				stop,
+			}
+		}
+
+		/// The owner's device, connected through `address`.
+		async fn connect(&self, address: SocketAddr) -> TestClient {
+			let keys = self.keys.borrow().clone();
+			let mut host = new_host();
+			let peer = host.connect(address, 1, keys.ids.connect_data).unwrap();
+			let mut client = TestClient {
+				host,
+				peer,
+				keys,
+				sequence_number: 0,
+			};
+			client
+				.wait_for("the connection", |event| matches!(event, Some(Event::Connect { .. })))
+				.await;
+			client
+		}
+
+		/// Ping, and wait until the host has handled that and everything before it.
+		async fn ping(&self, client: &mut TestClient) {
+			let sent = Instant::now();
+			client.send(&[0x00, 0x02, 0x00, 0x00]);
+			client
+				.wait_for("the ping", |_| {
+					let since_sent = sent.elapsed();
+					self.keepalive.elapsed() < since_sent
+				})
+				.await;
+		}
+	}
+
+	impl Drop for TestStream {
+		fn drop(&mut self) {
+			let _ = self.stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown);
+		}
+	}
+
+	struct TestClient {
+		host: Host,
+		peer: tokio_enet::PeerId,
+		keys: SessionKeyData,
+		sequence_number: u32,
+	}
+
+	impl TestClient {
+		fn send(&mut self, message: &[u8]) {
+			let sealed = seal(&self.keys, self.sequence_number, message);
+			self.sequence_number += 1;
+			self.send_plain(&sealed);
+		}
+
+		fn send_plain(&mut self, data: &[u8]) {
+			let packet = Packet::new(data, PacketMode::ReliableSequenced);
+			self.host.peer_mut(self.peer).unwrap().send(0, packet).unwrap();
+		}
+
+		/// Service the connection until `done`, which gets every event and also runs without one.
+		async fn wait_for(&mut self, what: &str, mut done: impl FnMut(Option<Event>) -> bool) {
+			tokio::time::timeout(Duration::from_secs(20), async {
+				while !done(self.host.service(Duration::from_millis(10)).await.unwrap()) {}
+			})
+			.await
+			.unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+		}
+	}
+
+	fn new_host() -> Host {
+		let config = HostConfig {
+			peer_count: 2,
+			channel_limit: 0x30,
+			..Default::default()
+		};
+		Host::bind("127.0.0.1:0".parse().unwrap(), config).unwrap()
+	}
+
+	/// A control message as the client with `keys` sends it.
+	fn seal(keys: &SessionKeyData, sequence_number: u32, message: &[u8]) -> Vec<u8> {
+		let mut payload = message.to_vec();
+		let tag = Aead::session(keys.ciphers.cipher, keys)
+			.unwrap()
+			.seal(&control_nonce(sequence_number, b'C'), b"", &mut payload)
+			.unwrap();
+		EncryptedControlMessage {
+			length: (4 + ENCRYPTION_TAG_LENGTH + payload.len()) as u16,
+			sequence_number,
+			tag,
+			payload,
+		}
+		.as_bytes()
+	}
+
+	#[tokio::test]
+	async fn a_stray_packet_does_not_end_the_session() {
+		let stream = TestStream::start();
+		let mut client = stream.connect(stream.address).await;
+
+		for data in [&[0xff_u8, 0xff, 0x00, 0x00][..], &[0x00][..]] {
+			client.send_plain(data);
+			client.send(data);
+		}
+		stream.ping(&mut client).await;
+		assert!(!stream.stop.is_shutdown_triggered());
+	}
 
 	#[test]
 	fn a_short_input_message_is_refused() {
@@ -983,26 +1161,12 @@ mod tests {
 
 	#[test]
 	fn only_messages_under_the_clients_key_open() {
-		let seal = |keys: &SessionKeyData| {
-			let mut payload = vec![0x02, 0x03, 0, 0];
-			let tag = Aead::session(keys.ciphers.cipher, keys)
-				.unwrap()
-				.seal(&control_nonce(7, b'C'), b"", &mut payload)
-				.unwrap();
-			let length = (4 + ENCRYPTION_TAG_LENGTH + payload.len()) as u16;
-			EncryptedControlMessage {
-				length,
-				sequence_number: 7,
-				tag,
-				payload,
-			}
-			.as_bytes()
-		};
+		const REQUEST_IDR: [u8; 4] = [0x02, 0x03, 0, 0];
 		let keys = SessionKeyData::new(vec![1; 16], 1);
 		let other = SessionKeyData::new(vec![2; 16], 1);
-		assert_eq!(open_message(&keys, &seal(&keys)), Some(vec![0x02, 0x03, 0, 0]));
-		assert_eq!(open_message(&keys, &seal(&other)), None);
+		assert_eq!(open_message(&keys, &seal(&keys, 7, &REQUEST_IDR)), Some(REQUEST_IDR.to_vec()));
+		assert_eq!(open_message(&keys, &seal(&other, 7, &REQUEST_IDR)), None);
 		// A plain request for a key frame.
-		assert_eq!(open_message(&keys, &[0x02, 0x03, 0, 0]), None);
+		assert_eq!(open_message(&keys, &REQUEST_IDR), None);
 	}
 }
