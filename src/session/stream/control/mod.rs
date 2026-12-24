@@ -136,6 +136,10 @@ const PEER_TIMEOUT_MS: u32 = 30_000;
 /// ENet's retry limit (its default).
 const PEER_TIMEOUT_LIMIT: u32 = 32;
 
+/// Time without a packet from the owner's device after which its held input is released: a game must
+/// not run on with a pressed stick. Moonlight clients ping every 100 ms.
+const CLIENT_SILENCE: Duration = Duration::from_secs(2);
+
 const ENCRYPTION_TAG_LENGTH: usize = 16;
 // Sequence number + tag + control message id.
 const MINIMUM_ENCRYPTED_LENGTH: usize = 4 + ENCRYPTION_TAG_LENGTH + 4;
@@ -683,6 +687,43 @@ fn owner_connected(
 	owner.video.set_away(false);
 }
 
+/// Whether the owner's device may hold input, and since when it is silent.
+struct OwnerInput {
+	last_packet: Instant,
+	released: bool,
+}
+
+impl OwnerInput {
+	fn new(now: Instant) -> Self {
+		Self {
+			last_packet: now,
+			released: true,
+		}
+	}
+
+	fn packet_arrived(&mut self, now: Instant) {
+		self.last_packet = now;
+		self.released = false;
+	}
+
+	fn is_silent(&self, now: Instant) -> bool {
+		now.saturating_duration_since(self.last_packet) >= CLIENT_SILENCE
+	}
+
+	/// Release what the device holds, unless that happened since its last packet.
+	async fn release(&mut self, input_handler: &InputHandler) {
+		if !std::mem::replace(&mut self.released, true) {
+			input_handler.release_all().await;
+		}
+	}
+
+	/// A device connected. Whoever streamed before it, a browser included, can have left input held.
+	async fn connected(&mut self, input_handler: &InputHandler) {
+		input_handler.release_all().await;
+		*self = Self::new(Instant::now());
+	}
+}
+
 /// The longest wait before the control loop looks for changes in the session that do not wake it.
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -739,6 +780,7 @@ async fn run_control_loop(
 	// The guests' peers.
 	let mut guests = ConnectedGuests::new();
 	let mut network_failing = false;
+	let mut owner_input = OwnerInput::new(Instant::now());
 
 	while !stop_session_manager.is_shutdown_triggered() {
 		// Stop when nobody streams any more, or the owner's device stayed away too long.
@@ -776,6 +818,7 @@ async fn run_control_loop(
 		if kick.swap(false, Ordering::Relaxed) && owner.peer.is_some() {
 			tracing::info!("A browser took over the session; ending the Moonlight client's stream.");
 			guest_links.set_owner_connected(false);
+			owner_input.release(&owner.input).await;
 			// The cursor and the frame timing go back to the session, for the browser.
 			features.left();
 			owner.stream.reset();
@@ -830,6 +873,11 @@ async fn run_control_loop(
 		}
 		network_failing = serviced.is_err();
 
+		// Only when no packet waits, so that a pause of this loop does not count as silence.
+		if !matches!(serviced, Ok(Some(_))) && owner.peer.is_some() && owner_input.is_silent(Instant::now()) {
+			owner_input.release(&owner.input).await;
+		}
+
 		match serviced {
 			Ok(Some(Event::Connect { peer_id, data })) => {
 				if let Some(peer) = host.peer_mut(peer_id) {
@@ -852,6 +900,7 @@ async fn run_control_loop(
 					},
 					Connect::Ours => {
 						owner_connected(&mut owner, peer_id, &mut features, &guest_links);
+						owner_input.connected(&owner.input).await;
 					},
 					Connect::Other => match guest_links.find(data) {
 						Some(link) => {
@@ -889,13 +938,16 @@ async fn run_control_loop(
 					owner.peer = None;
 					guest_links.set_owner_connected(false);
 					video_handle.set_away(true);
+					owner_input.release(&owner.input).await;
 					features.left();
 					owner.stream.reset();
 				}
 			},
 			Ok(Some(Event::Intercepted { data, .. })) if repeat_input::is_direct_input(&data) => {
 				let now = Instant::now();
-				if !owner.direct_input(&data, now).await {
+				if owner.direct_input(&data, now).await {
+					owner_input.packet_arrived(now);
+				} else {
 					for guest in guests.values_mut() {
 						if guest.client.direct_input(&data, now).await {
 							break;
@@ -943,11 +995,13 @@ async fn run_control_loop(
 				};
 				if unproven.remove(&peer_id) {
 					owner_connected(&mut owner, peer_id, &mut features, &guest_links);
+					owner_input.connected(&owner.input).await;
 				}
 				// A message of a connection the client left would count for the one it has now.
 				if owner.peer != Some(peer_id) {
 					continue;
 				}
+				owner_input.packet_arrived(Instant::now());
 				let Ok(control_message) = ControlMessage::from_bytes(&opened) else {
 					continue;
 				};
@@ -1007,6 +1061,7 @@ mod tests {
 	/// A running control loop and what the session keeps of it.
 	struct TestStream {
 		address: SocketAddr,
+		input: Arc<InputHandler>,
 		keys: watch::Sender<SessionKeyData>,
 		keepalive: KeepAlive,
 		stop: ShutdownManager<SessionShutdownReason>,
@@ -1043,7 +1098,7 @@ mod tests {
 					sandbox_root: None,
 					usb: None,
 				},
-				input,
+				input.clone(),
 				stop.clone(),
 				watch::channel(HdrModeState::new(false)).1,
 				keepalive.clone(),
@@ -1055,6 +1110,7 @@ mod tests {
 			));
 			Self {
 				address,
+				input,
 				keys,
 				keepalive,
 				stop,
@@ -1205,6 +1261,61 @@ mod tests {
 		assert!(took < Duration::from_secs(5), "took {took:?}");
 	}
 
+	/// The key A, pressed.
+	const KEY_DOWN: [u8; 18] = [0x06, 0x02, 14, 0, 0, 0, 0, 10, 0x03, 0, 0, 0, 0x00, 0x41, 0x80, 0, 0, 0];
+
+	#[tokio::test]
+	async fn a_disconnect_releases_held_input() {
+		let stream = TestStream::start();
+		let mut client = stream.connect(stream.address).await;
+		client.send(&KEY_DOWN);
+		stream.ping(&mut client).await;
+		assert!(stream.input.holds_a_key());
+
+		client.host.peer_mut(client.peer).unwrap().disconnect(0);
+		client.wait_for("the release", |_| !stream.input.holds_a_key()).await;
+	}
+
+	/// The old connection of a client that lost its network lives on for 30 seconds.
+	#[tokio::test]
+	async fn a_new_connection_releases_held_input() {
+		let stream = TestStream::start();
+		let mut client = stream.connect(stream.address).await;
+		client.send(&KEY_DOWN);
+		stream.ping(&mut client).await;
+		assert!(stream.input.holds_a_key());
+
+		let mut client = stream.connect(stream.address).await;
+		stream.ping(&mut client).await;
+		assert!(!stream.input.holds_a_key());
+	}
+
+	#[tokio::test]
+	async fn a_silent_client_loses_held_input() {
+		let stream = TestStream::start();
+		let mut client = stream.connect(stream.address).await;
+		client.send(&KEY_DOWN);
+		stream.ping(&mut client).await;
+		assert!(stream.input.holds_a_key());
+
+		// ENet still answers for the client, so the connection stays.
+		client.wait_for("the release", |_| !stream.input.holds_a_key()).await;
+		assert!(stream.keepalive.elapsed() >= CLIENT_SILENCE - Duration::from_millis(100));
+
+		client.send(&KEY_DOWN);
+		stream.ping(&mut client).await;
+		assert!(stream.input.holds_a_key(), "the client can go on after its silence");
+	}
+
+	#[test]
+	fn silence_counts_from_the_last_packet() {
+		let start = Instant::now();
+		let mut client = OwnerInput::new(start);
+		client.packet_arrived(start + CLIENT_SILENCE);
+		assert!(!client.is_silent(start + CLIENT_SILENCE * 2 - Duration::from_millis(1)));
+		assert!(client.is_silent(start + CLIENT_SILENCE * 2));
+	}
+
 	#[tokio::test]
 	async fn a_stray_packet_does_not_end_the_session() {
 		let stream = TestStream::start();
@@ -1232,7 +1343,10 @@ mod tests {
 		const REQUEST_IDR: [u8; 4] = [0x02, 0x03, 0, 0];
 		let keys = SessionKeyData::new(vec![1; 16], 1);
 		let other = SessionKeyData::new(vec![2; 16], 1);
-		assert_eq!(open_message(&keys, &seal(&keys, 7, &REQUEST_IDR)), Some(REQUEST_IDR.to_vec()));
+		assert_eq!(
+			open_message(&keys, &seal(&keys, 7, &REQUEST_IDR)),
+			Some(REQUEST_IDR.to_vec())
+		);
 		assert_eq!(open_message(&keys, &seal(&other, 7, &REQUEST_IDR)), None);
 		// A plain request for a key frame.
 		assert_eq!(open_message(&keys, &REQUEST_IDR), None);

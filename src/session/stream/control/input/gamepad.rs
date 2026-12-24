@@ -671,6 +671,19 @@ impl Gamepad {
 		});
 	}
 
+	/// Let go of everything that is held, as if the player put the gamepad down.
+	pub fn release(&self) {
+		self.pad.update(|state| {
+			state.buttons = 0;
+			state.left_stick = Default::default();
+			state.right_stick = Default::default();
+			state.left_trigger = 0;
+			state.right_trigger = 0;
+			state.touch.iter_mut().for_each(|point| point.active = false);
+			state.gyro = Default::default();
+		});
+	}
+
 	pub fn touch(&mut self, touch: &GamepadTouch) {
 		// The touch event types.
 		const DOWN: u8 = 0x01;

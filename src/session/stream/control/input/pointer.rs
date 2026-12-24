@@ -93,6 +93,15 @@ impl PointerShare {
 		}
 	}
 
+	/// `client` lets go of its buttons, which this returns, and keeps the pointer.
+	pub(crate) fn release(&self, client: u32) -> Vec<u32> {
+		let mut state = self.lock();
+		if state.holder != client {
+			return Vec::new();
+		}
+		std::mem::take(&mut state.pressed)
+	}
+
 	/// `client` leaves: the owner holds the pointer again. Returns the buttons to let go.
 	pub(crate) fn leave(&self, client: u32) -> Vec<u32> {
 		let mut state = self.lock();
@@ -138,6 +147,16 @@ pub(crate) fn guest_point(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_client_releases_only_its_own_buttons() {
+		let share = PointerShare::default();
+		let guest = 1;
+		share.button(OWNER, 0x110, true);
+		assert_eq!(share.release(guest), Vec::<u32>::new());
+		assert_eq!(share.release(OWNER), vec![0x110]);
+		assert_eq!(share.release(OWNER), Vec::<u32>::new());
+	}
 
 	#[test]
 	fn a_guest_waits_until_the_pointer_is_unused() {

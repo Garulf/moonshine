@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -171,9 +172,39 @@ impl InputEvent {
 	}
 }
 
+enum GamepadMessage {
+	Event(InputEvent, mpsc::Sender<FeedbackCommand>),
+	/// Let go of everything held on the gamepads. They stay plugged in.
+	ReleaseAll,
+}
+
+/// The fingers and the pen that a client has on the screen.
+#[derive(Default)]
+struct Contacts {
+	fingers: BTreeSet<u32>,
+	pen: bool,
+}
+
+impl Contacts {
+	fn track(&mut self, event: &SeatEvent) {
+		match event {
+			SeatEvent::TouchDown { slot, .. } => {
+				self.fingers.insert(*slot);
+			},
+			SeatEvent::TouchUp { slot } => {
+				self.fingers.remove(slot);
+			},
+			SeatEvent::TouchCancel => self.fingers.clear(),
+			SeatEvent::Pen(_) => self.pen = true,
+			SeatEvent::PenLeave => self.pen = false,
+			_ => (),
+		}
+	}
+}
+
 pub(crate) struct InputHandler {
 	compositor: CompositorInput,
-	gamepad_tx: mpsc::Sender<(InputEvent, mpsc::Sender<FeedbackCommand>)>,
+	gamepad_tx: mpsc::Sender<GamepadMessage>,
 	/// The inputs the session's device may send ([`Permissions`] bits).
 	permissions: Arc<AtomicU32>,
 	gamepad_config: GamepadConfig,
@@ -182,8 +213,9 @@ pub(crate) struct InputHandler {
 	pointer: PointerShare,
 	/// Whose input this handles.
 	client: Client,
-	/// The keys a guest holds, which go when it leaves.
+	/// The keys the client holds, which go when it leaves.
 	keys_down: std::sync::Mutex<Vec<u32>>,
+	contacts: std::sync::Mutex<Contacts>,
 	trouble: Arc<Trouble>,
 }
 
@@ -309,6 +341,7 @@ impl InputHandler {
 			pointer,
 			client,
 			keys_down: std::sync::Mutex::new(Vec::new()),
+			contacts: Default::default(),
 			trouble,
 		})
 	}
@@ -368,6 +401,34 @@ impl InputHandler {
 		}
 	}
 
+	/// Let go of everything the client holds, as if the player put the controls down.
+	pub async fn release_all(&self) {
+		let keys = std::mem::take(&mut *self.keys_down());
+		for code in keys {
+			self.compositor.send(SeatEvent::Key { code, pressed: false });
+		}
+		for code in self.pointer.release(self.client.id()) {
+			self.compositor.send(SeatEvent::PointerButton { code, pressed: false });
+		}
+		let contacts = std::mem::take(&mut *self.contacts());
+		// Touches are cancelled rather than lifted, because a lifted finger clicks.
+		if !contacts.fingers.is_empty() {
+			self.compositor.send_touch(SeatEvent::TouchCancel);
+		}
+		if contacts.pen {
+			self.compositor.send(SeatEvent::PenLeave);
+		}
+		if self.gamepad_tx.send(GamepadMessage::ReleaseAll).await.is_err() {
+			tracing::warn!("Failed to release the gamepads: the input handler stopped.");
+		}
+	}
+
+	/// Whether the client holds a key.
+	#[cfg(test)]
+	pub fn holds_a_key(&self) -> bool {
+		!self.keys_down().is_empty()
+	}
+
 	/// Change the inputs a guest may send. A guest that may no longer use the keyboard or the
 	/// mouse lets go of what it holds, as if it left.
 	pub fn set_permissions(&self, permissions: u32) {
@@ -408,16 +469,17 @@ impl InputHandler {
 		self.pointer.holder()
 	}
 
-	/// The keys a guest pressed and did not let go yet. Empty for the owner.
+	/// The keys the client pressed and did not let go yet.
 	fn keys_down(&self) -> std::sync::MutexGuard<'_, Vec<u32>> {
 		self.keys_down.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 	}
 
-	/// Note a guest's key press or release, for [`Self::leave`].
+	fn contacts(&self) -> std::sync::MutexGuard<'_, Contacts> {
+		self.contacts.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+	}
+
+	/// Note a key press or release, for [`Self::leave`] and [`Self::release_all`].
 	fn note_key(&self, code: u32, pressed: bool) {
-		if matches!(self.client, Client::Owner) {
-			return;
-		}
 		let mut keys = self.keys_down();
 		keys.retain(|&down| down != code);
 		if pressed {
@@ -580,12 +642,15 @@ impl InputHandler {
 					PointerEventKind::Hover | PointerEventKind::ButtonOnly | PointerEventKind::HoverLeave => None,
 				};
 				if let Some(seat_event) = seat_event {
+					self.contacts().track(&seat_event);
 					self.compositor.send_touch(seat_event);
 				}
 			},
 			InputEvent::Pen(event) => {
 				tracing::trace!("Pen input: {event:?}");
-				self.compositor.send(pen_event(&self.compositor, &event));
+				let seat_event = pen_event(&self.compositor, &event);
+				self.contacts().track(&seat_event);
+				self.compositor.send(seat_event);
 			},
 			InputEvent::Utf8Text(text) => {
 				tracing::trace!("Typing clipboard text.");
@@ -597,12 +662,12 @@ impl InputHandler {
 			gamepad_event => match self.client {
 				Client::Owner => {
 					self.gamepad_tx
-						.send((gamepad_event, feedback))
+						.send(GamepadMessage::Event(gamepad_event, feedback))
 						.await
 						.map_err(|e| tracing::warn!("Failed to send gamepad event: {e}"))?;
 				},
 				Client::Guest { id, .. } => {
-					if let Err(e) = self.gamepad_tx.try_send((gamepad_event, feedback)) {
+					if let Err(e) = self.gamepad_tx.try_send(GamepadMessage::Event(gamepad_event, feedback)) {
 						tracing::debug!("Dropping a gamepad event of guest {id}: {e}");
 					}
 				},
@@ -799,6 +864,16 @@ impl GamepadSlot {
 		self.maybe_fire_rumble(transition, now)
 	}
 
+	/// Let go of everything, and end the hold-to-Home pulse. Without the remap's reset, its next
+	/// deadline would press the held buttons again.
+	fn release(&mut self) {
+		self.remap.reset();
+		self.gamepad.release();
+		if self.home_rumble_off_at.take().is_some() {
+			self.send_rumble(0, 0);
+		}
+	}
+
 	/// The next time at which `advance()` should be called, or `None`.
 	/// Includes both remap deadlines and the rumble turn-off deadline.
 	fn next_deadline(&self) -> Option<Instant> {
@@ -846,7 +921,7 @@ impl GamepadSlot {
 }
 
 async fn run_gamepad_handler(
-	mut command_rx: mpsc::Receiver<(InputEvent, mpsc::Sender<FeedbackCommand>)>,
+	mut command_rx: mpsc::Receiver<GamepadMessage>,
 	stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	gamepad_config: GamepadConfig,
 	device_tag: String,
@@ -890,7 +965,19 @@ async fn run_gamepad_handler(
 		}
 	}
 
-	while let Ok(Some((command, feedback_tx))) = stop_session_manager.wrap_cancel(command_rx.recv()).await {
+	while let Ok(Some(message)) = stop_session_manager.wrap_cancel(command_rx.recv()).await {
+		let (command, feedback_tx) = match message {
+			GamepadMessage::Event(event, feedback_tx) => (event, feedback_tx),
+			GamepadMessage::ReleaseAll => {
+				gamepads
+					.lock()
+					.await
+					.iter_mut()
+					.flatten()
+					.for_each(GamepadSlot::release);
+				continue;
+			},
+		};
 		match command {
 			InputEvent::ControllerIdentity(identity) => {
 				tracing::debug!("Controller identity: {identity:?}");
