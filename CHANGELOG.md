@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Start the video sooner: the error correction no longer needs seconds of preparation on a slow CPU.
+- Encrypt streams with less CPU time.
+- Answer a client's request for a key frame or a recovery frame up to one frame sooner.
+- Send rumble and other controller feedback at once, not up to 10 ms later.
+
+### Fixed
+
+- Keep the QoS marking on video packets that are sent with segmentation offload.
+- Make box art without holding up the threads that send a running stream.
+
 ## [v0.23.0] - 24-12-2026
 
 ### Added
