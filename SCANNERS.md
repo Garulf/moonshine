@@ -58,7 +58,7 @@ Add one `[[application_scanner]]` table per scanner. Each scanned application ge
 
 ### Steam
 
-Finds all installed Steam games. The default configuration includes this scanner.
+Finds all installed Steam games, and the non-Steam games added to Steam (with their library art as box art). The default configuration includes this scanner.
 
 ```toml
 [[application_scanner]]
