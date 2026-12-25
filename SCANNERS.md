@@ -44,7 +44,7 @@ post_command = [
 - `working_directory` (optional): The directory to start the application (and its `pre_command` and `post_command`) in. `~` and environment variables are expanded. The directory must exist. Defaults to your home directory.
 - `steam_integration` (optional): Turn it on for Steam Big Picture, so its overlay and focus work. Leave it off for everything else. Off by default.
 - `pre_command` (optional): Commands to run before the application starts. They run in order, outside the sandbox, and the session waits until they finish (at most 90 seconds each). If one fails, the application does not start.
-- `post_command` (optional): Commands to run after the application stops. They run in order, outside the sandbox (at most 90 seconds each). The session does not wait for them.
+- `post_command` (optional): Commands to run after the application stops. They run in order, outside the sandbox (at most 90 seconds each). The session does not wait for them, but the next `pre_command` and a stop of Moonshine do, for at most 30 seconds.
 - `profile` (optional): Run the application with a home folder of its own, `~/.local/share/moonshine/profiles/<profile>`. For example, Steam in the stream can then use another account than Steam on the desktop.
 - `host_gamepads` (optional): Also give the application the controllers that are connected to this computer, not only the stream's gamepads. Off by default.
 - `stdout`, `stderr` (optional): Where the application's output goes: `null` (the default), `journal`, `inherit` (Moonshine's own output), `file:<path>`, `append:<path>` or `truncate:<path>`.

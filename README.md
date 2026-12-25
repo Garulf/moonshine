@@ -274,7 +274,7 @@ Settings in the `[sandbox]` table:
 
 - `devices`: more device nodes for the applications, if the sandbox hides them.
 - `hide`: files and folders that the applications do not see. A folder is empty in the sandbox. A file cannot be opened. Moonshine reads this when it launches an application, and skips paths that do not exist.
-- `stop_timeout_secs`: seconds that applications get to exit when a stream stops, before Moonshine kills them (default 5). Raise it for a game that saves when it exits. Clients and the control panel wait for the application to exit before they start the next stream.
+- `stop_timeout_secs`: seconds that applications get to exit when a stream stops, before Moonshine kills them (default 5). Raise it for a game that saves when it exits. Clients and the control panel wait for the application to exit before they start the next stream. systemd kills Moonshine itself after `TimeoutStopSec` (usually 90 seconds): raise that too if you set more than 45 seconds here.
 
 ```toml
 [sandbox]
