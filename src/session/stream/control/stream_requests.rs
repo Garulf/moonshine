@@ -248,10 +248,10 @@ mod tests {
 	fn a_bitrate_message_leaves_room_for_fec_audio_and_overhead() {
 		let (mut requests, mut changes) = requests();
 		assert!(requests.handle(SET_BITRATE_MESSAGE, &20_000_u32.to_le_bytes()));
-		assert_eq!(next_bitrate(&mut changes), Some(11_404_000));
+		assert_eq!(next_bitrate(&mut changes), Some(13_506_285));
 		// At most the bitrate of the launch, which the encoder was made for.
 		assert!(requests.handle(SET_BITRATE_MESSAGE, &80_000_u32.to_le_bytes()));
-		assert_eq!(next_bitrate(&mut changes), Some(23_404_000));
+		assert_eq!(next_bitrate(&mut changes), Some(27_077_714));
 	}
 
 	#[test]
@@ -271,10 +271,10 @@ mod tests {
 
 		requests.video.set_joined_bitrate(20_000);
 		requests.use_joined_bitrate();
-		assert_eq!(next_bitrate(&mut changes), Some(11_404_000));
+		assert_eq!(next_bitrate(&mut changes), Some(13_506_285));
 		// Only once: the client can change it after that.
 		requests.handle(SET_BITRATE_MESSAGE, &10_000_u32.to_le_bytes());
-		assert_eq!(next_bitrate(&mut changes), Some(5_404_000));
+		assert_eq!(next_bitrate(&mut changes), Some(6_720_571));
 		requests.use_joined_bitrate();
 		assert_eq!(next_bitrate(&mut changes), None);
 	}

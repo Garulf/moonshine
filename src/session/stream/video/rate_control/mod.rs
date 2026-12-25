@@ -290,7 +290,7 @@ impl RateController {
 			bps as f64 * REPEAT_SHARE <= estimate && self.last_loss.is_some_and(|at| since(now, at) < REPEAT_HOLD)
 		});
 		RatePlan {
-			encoder_bps: encoder as u32,
+			encoder_bps: encoder.round() as u32,
 			fec_percent: self.fec_percent,
 			audio_repeats,
 			link,

@@ -221,20 +221,21 @@ impl Default for VideoStreamConfig {
 	}
 }
 
-/// The video bitrate that keeps a stream within `configured` bits per second,
-/// as Sunshine computes it from `x-ml-video.configuredBitrateKbps` in
-/// `cmd_announce()` (src/rtsp.cpp): take off the FEC parity (unless over 80%),
-/// then the audio bitrate (at most a fifth of what's left), then 500 kb/s for
-/// packet headers and control traffic (at most a tenth). The caps stop a low
-/// bitrate from leaving almost nothing for video.
+/// The share of a full video packet that is video, in percent. The rest is headers, the stream's
+/// and those of UDP and IPv4: 60 of the 1436 bytes that a 1392-byte packet takes.
+const PACKET_VIDEO_PERCENT: u64 = 95;
+
+/// The video bitrate that keeps a stream within `configured` bits per second
+/// (`x-ml-video.configuredBitrateKbps`): the audio bitrate comes off (at most a fifth), then the
+/// packet headers, and video and FEC parity share the rest.
+///
+/// The parity is `fec_percentage` percent of the video, not of the whole stream. Sunshine takes
+/// that share off the whole, which leaves a stream with much FEC well below what the client asked
+/// for: at 40%, 30 Mb/s became 17.4 Mb/s of video, 25 Mb/s on the wire.
 pub fn video_bitrate_within(configured: usize, fec_percentage: u8, audio_bitrate: usize) -> usize {
-	let mut bitrate = configured as u64;
-	if fec_percentage <= 80 {
-		bitrate = bitrate * (100 - u64::from(fec_percentage)) / 100;
-	}
-	bitrate -= (audio_bitrate as u64).min(bitrate / 5);
-	bitrate -= 500_000.min(bitrate / 10);
-	bitrate as usize
+	let configured = configured as u64;
+	let packets = configured - (audio_bitrate as u64).min(configured / 5);
+	(packets * PACKET_VIDEO_PERCENT / (100 + u64::from(fec_percentage))) as usize
 }
 
 /// Average frames a keyframe burst spans, FEC included, for sizing the
@@ -1553,12 +1554,9 @@ mod tests {
 
 	#[test]
 	fn video_bitrate_leaves_room_for_fec_audio_and_overhead() {
-		// Sunshine's numbers for 20 Mb/s, 20% FEC and high-quality stereo.
-		assert_eq!(video_bitrate_within(20_000_000, 20, 512_000), 14_988_000);
-		// At a low bitrate the caps keep most of it for video.
-		assert_eq!(video_bitrate_within(1_000_000, 20, 512_000), 576_000);
-		// FEC over 80% isn't taken off.
-		assert_eq!(video_bitrate_within(20_000_000, 90, 512_000), 18_988_000);
+		assert_eq!(video_bitrate_within(20_000_000, 20, 512_000), 15_428_000);
+		// The audio takes at most a fifth of a low bitrate.
+		assert_eq!(video_bitrate_within(1_000_000, 20, 512_000), 633_333);
 		// The largest bitrate a client can ask for doesn't overflow.
 		let largest = u32::MAX as usize;
 		assert!(video_bitrate_within(largest, 0, 0) < largest);
@@ -1588,3 +1586,20 @@ mod tests {
 		assert_eq!(config(1200).clamp_packet_size(1392), 1200);
 	}
 }
+	#[test]
+	fn a_stream_fills_the_clients_bitrate_whatever_its_fec() {
+		const PAYLOAD: f64 = 1376.0;
+		const HEADERS: f64 = 60.0;
+		for (configured, audio) in [(10_000_000, 96_000), (30_000_000, 96_000), (150_000_000, 512_000)] {
+			for fec in [0, 5, 20, 40, 90] {
+				let video = video_bitrate_within(configured, fec, audio) as f64;
+				let wire = video * (1.0 + f64::from(fec) / 100.0) * (PAYLOAD + HEADERS) / PAYLOAD;
+				let share = (wire + audio as f64) / configured as f64;
+				assert!(
+					(0.99..=1.01).contains(&share),
+					"{fec}% FEC takes {share} of {configured}"
+				);
+			}
+		}
+	}
+

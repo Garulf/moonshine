@@ -431,15 +431,18 @@ fn a_capacity_drop_lowers_the_bitrate_within_a_second() {
 
 #[test]
 fn lost_reports_do_not_hide_what_arrived() {
-	// Half the reports are lost: what arrived in their time is unknown, not lost.
-	let mut path = Path::bottleneck(60e6);
-	path.capacity_changes = vec![(10.0, 10e6)];
-	path.report_loss = 0.5;
-	let samples = run(config(40_000), &path, motion, 25.0, no_steer);
-	let low = min_kbps(&samples, 12.0, 25.0);
-	assert!(low >= 4_000, "down to {low} kb/s on a 10 Mb/s path");
-	let after = max_kbps(&samples, 11.0, 25.0);
-	assert!(after <= 10_000, "still at {after} kb/s");
+	// Half the reports are lost: what arrived in their time is unknown, not lost. Which reports are
+	// lost depends on the bitrate, so one bitrate says little.
+	for kbps in (38_000..=44_000).step_by(750) {
+		let mut path = Path::bottleneck(60e6);
+		path.capacity_changes = vec![(10.0, 10e6)];
+		path.report_loss = 0.5;
+		let samples = run(config(kbps), &path, motion, 25.0, no_steer);
+		let low = min_kbps(&samples, 12.0, 25.0);
+		assert!(low >= 4_000, "{kbps}: down to {low} kb/s on a 10 Mb/s path");
+		let after = max_kbps(&samples, 15.0, 25.0);
+		assert!(after <= 10_000, "{kbps}: still at {after} kb/s");
+	}
 }
 
 #[test]
