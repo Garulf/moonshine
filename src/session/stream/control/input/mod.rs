@@ -215,6 +215,8 @@ pub(crate) struct InputHandler {
 	client: Client,
 	/// The keys the client holds, which go when it leaves.
 	keys_down: std::sync::Mutex<Vec<u32>>,
+	/// The buttons a second screen holds, which has no part in the shared pointer.
+	second_screen_buttons: std::sync::Mutex<Vec<u32>>,
 	contacts: std::sync::Mutex<Contacts>,
 	trouble: Arc<Trouble>,
 }
@@ -262,10 +264,29 @@ impl Client {
 			Self::Guest { id, .. } => ((id - 1) % 15 + 1) as u8 * 16,
 		}
 	}
-}
 
-/// The inputs a guest never sends: its touch and pen would fight the owner's.
-const GUEST_NEVER: u32 = Permissions::TOUCH | Permissions::PEN;
+	/// The inputs the client never sends, whatever its permissions: a guest's touch and pen would
+	/// fight the owner's. The touch of a second screen is the pointer there.
+	fn never(self) -> u32 {
+		match self {
+			Self::Owner => 0,
+			Self::Guest {
+				second_screen: true, ..
+			} => Permissions::PEN,
+			Self::Guest { .. } => Permissions::TOUCH | Permissions::PEN,
+		}
+	}
+
+	fn is_second_screen(self) -> bool {
+		matches!(
+			self,
+			Self::Guest {
+				second_screen: true,
+				..
+			}
+		)
+	}
+}
 
 impl InputHandler {
 	pub fn new(
@@ -341,6 +362,7 @@ impl InputHandler {
 			pointer,
 			client,
 			keys_down: std::sync::Mutex::new(Vec::new()),
+			second_screen_buttons: Default::default(),
 			contacts: Default::default(),
 			trouble,
 		})
@@ -349,7 +371,7 @@ impl InputHandler {
 	/// The input handler of a guest beside the owner of `self`: the same compositor and pointer,
 	/// and its own gamepads, which come after the owner's as the next players and stop with
 	/// `stop`. `id` is the guest's number in the guest list. `permissions` are the inputs the
-	/// guest may send, without touch and pen. Its stream is `stream` in size.
+	/// guest may send; [`Client::never`] says which of them it cannot. Its stream is `stream` in size.
 	pub fn guest(
 		&self,
 		id: u32,
@@ -385,7 +407,8 @@ impl InputHandler {
 
 	/// The guest leaves: the owner holds the pointer again, and the guest's buttons and keys go.
 	pub fn leave(&self) {
-		let buttons = self.pointer.leave(self.client.id());
+		let mut buttons = self.pointer.leave(self.client.id());
+		buttons.append(&mut self.second_screen_buttons());
 		let keys = std::mem::take(&mut *self.keys_down());
 		if !buttons.is_empty() || !keys.is_empty() {
 			tracing::debug!(
@@ -407,7 +430,9 @@ impl InputHandler {
 		for code in keys {
 			self.compositor.send(SeatEvent::Key { code, pressed: false });
 		}
-		for code in self.pointer.release(self.client.id()) {
+		let mut buttons = self.pointer.release(self.client.id());
+		buttons.append(&mut self.second_screen_buttons());
+		for code in buttons {
 			self.compositor.send(SeatEvent::PointerButton { code, pressed: false });
 		}
 		let contacts = std::mem::take(&mut *self.contacts());
@@ -489,6 +514,26 @@ impl InputHandler {
 		self.keys_down.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 	}
 
+	fn second_screen_buttons(&self) -> std::sync::MutexGuard<'_, Vec<u32>> {
+		self.second_screen_buttons
+			.lock()
+			.unwrap_or_else(std::sync::PoisonError::into_inner)
+	}
+
+	/// Press or let go of a mouse button, and note it for [`Self::leave`] and [`Self::release_all`].
+	fn press_button(&self, code: u32, pressed: bool) {
+		if self.client.is_second_screen() {
+			let mut held = self.second_screen_buttons();
+			held.retain(|&down| down != code);
+			if pressed {
+				held.push(code);
+			}
+		} else {
+			self.pointer.button(self.client.id(), code, pressed);
+		}
+		self.compositor.send(SeatEvent::PointerButton { code, pressed });
+	}
+
 	fn contacts(&self) -> std::sync::MutexGuard<'_, Contacts> {
 		self.contacts.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 	}
@@ -517,23 +562,13 @@ impl InputHandler {
 
 	async fn handle_input(&self, event: InputEvent, feedback: mpsc::Sender<FeedbackCommand>) -> Result<(), ()> {
 		let needed = event.permission();
-		let mut allowed = self.permissions.load(Ordering::Relaxed);
-		if matches!(self.client, Client::Guest { .. }) {
-			allowed &= !GUEST_NEVER;
-		}
+		let allowed = self.permissions.load(Ordering::Relaxed) & !self.client.never();
 		if allowed & needed == 0 {
 			tracing::trace!("Dropping input the device may not send: {event:?}");
 			*self.refused() = Some(Instant::now());
 			return Ok(());
 		}
-		let second_screen = matches!(
-			self.client,
-			Client::Guest {
-				second_screen: true,
-				..
-			}
-		);
-		if needed == Permissions::MOUSE && !second_screen && !self.claim_pointer() {
+		if needed == Permissions::MOUSE && !self.client.is_second_screen() && !self.claim_pointer() {
 			tracing::trace!("Dropping pointer input: another client holds the pointer.");
 			return Ok(());
 		}
@@ -593,14 +628,12 @@ impl InputHandler {
 			InputEvent::MouseButtonDown(button) => {
 				tracing::trace!("Pressing mouse button: {button:?}");
 				let code: u32 = button.into();
-				self.pointer.button(self.client.id(), code, true);
-				self.compositor.send(SeatEvent::PointerButton { code, pressed: true });
+				self.press_button(code, true);
 			},
 			InputEvent::MouseButtonUp(button) => {
 				tracing::trace!("Releasing mouse button: {button:?}");
 				let code: u32 = button.into();
-				self.pointer.button(self.client.id(), code, false);
-				self.compositor.send(SeatEvent::PointerButton { code, pressed: false });
+				self.press_button(code, false);
 			},
 			InputEvent::MouseScrollVertical(event) => {
 				tracing::trace!("Scrolling vertically: {event:?}");
@@ -630,17 +663,11 @@ impl InputHandler {
 				match event.event_kind {
 					PointerEventKind::Down => {
 						self.compositor.send(motion);
-						self.compositor.send(SeatEvent::PointerButton {
-							code: left,
-							pressed: true,
-						});
+						self.press_button(left, true);
 					},
 					PointerEventKind::Move => self.compositor.send(motion),
 					PointerEventKind::Up | PointerEventKind::Cancel | PointerEventKind::CancelAll => {
-						self.compositor.send(SeatEvent::PointerButton {
-							code: left,
-							pressed: false,
-						});
+						self.press_button(left, false);
 					},
 					PointerEventKind::Hover | PointerEventKind::ButtonOnly | PointerEventKind::HoverLeave => {},
 				}
@@ -1301,10 +1328,49 @@ mod tests {
 				second_screen,
 			},
 			keys_down: Default::default(),
+			second_screen_buttons: Default::default(),
 			contacts: Default::default(),
 			trouble: Default::default(),
 		};
 		(handler, gamepad_rx)
+	}
+
+	fn touch(event_kind: super::PointerEventKind) -> InputEvent {
+		InputEvent::Touch(super::Touch {
+			event_kind,
+			pointer_id: 0,
+			x: 0.5,
+			y: 0.5,
+		})
+	}
+
+	#[tokio::test]
+	async fn a_touch_on_a_second_screen_is_its_mouse_button() {
+		use super::PointerEventKind;
+		let (feedback, _feedback_rx) = super::mpsc::channel(1);
+		let (screen, _gamepads) = guest(true);
+		let left = u32::from(super::MouseButton::Left);
+		let held = || screen.second_screen_buttons().clone();
+
+		let _ = screen
+			.handle_input(touch(PointerEventKind::Down), feedback.clone())
+			.await;
+		assert!(!screen.input_refused());
+		assert_eq!(held(), [left]);
+		let _ = screen.handle_input(touch(PointerEventKind::Up), feedback.clone()).await;
+		assert!(held().is_empty());
+
+		// The screen closes in the middle of a drag.
+		let button = InputEvent::MouseButtonDown(super::MouseButton::Left);
+		let _ = screen.handle_input(button, feedback.clone()).await;
+		assert_eq!(held(), [left]);
+		screen.leave();
+		assert!(held().is_empty());
+
+		// Another device's touch would fight the owner's.
+		let (guest, _gamepads) = guest(false);
+		let _ = guest.handle_input(touch(PointerEventKind::Down), feedback).await;
+		assert!(guest.input_refused());
 	}
 
 	#[tokio::test]
