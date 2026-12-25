@@ -413,6 +413,27 @@ impl Drop for InFlightGuard {
 	}
 }
 
+/// Asks the encoder for key frames, at most every [`Self::INTERVAL`]: when no frame can be read
+/// back, a key frame for each would only take more bitrate.
+struct KeyFrameRequests {
+	idr_tx: broadcast::Sender<()>,
+	asked: Option<std::time::Instant>,
+}
+
+impl KeyFrameRequests {
+	const INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+	fn ask(&mut self, now: std::time::Instant) {
+		if self
+			.asked
+			.is_none_or(|asked| now.saturating_duration_since(asked) >= Self::INTERVAL)
+		{
+			self.asked = Some(now);
+			let _ = self.idr_tx.send(());
+		}
+	}
+}
+
 /// Packet consumer thread: for each submitted frame, awaits its
 /// [`EncodeFuture`] to get the encoded packet, injects HDR SEI if needed,
 /// packetizes and sends it over the network channel, and emits latency stats.
@@ -451,8 +472,11 @@ async fn run_packet_consumer(
 	let mut next_rtp_ticks = 0u64;
 	// The HDR data of each picture, for a stream that has it.
 	let mut dynamic_metadata = dynamic_hdr(&ctx).map(DynamicMetadata::new);
-	// When the DVR last asked for a keyframe.
-	let mut dvr_asked: Option<std::time::Instant> = None;
+	let key_frames = || KeyFrameRequests {
+		idr_tx: idr_tx.clone(),
+		asked: None,
+	};
+	let (mut dvr_key_frames, mut lost_key_frames) = (key_frames(), key_frames());
 
 	// Driven by the message channel: one `Frame` per submitted frame. When the
 	// encoding thread drops its sender, this loop ends after the last frame.
@@ -477,19 +501,21 @@ async fn run_packet_consumer(
 		let mut packet = match future.resolve().await {
 			Ok(packet) => packet,
 			Err(e) => {
-				// A frame whose bitstream overflowed its destination buffer was
-				// truncated and is not sent. Request an IDR so the next frame is a
-				// keyframe, keeping the client's reference chain decodable.
+				// The frame is not sent, but later ones refer to it. Request an IDR so
+				// that the client can decode the stream again. The frame number is used
+				// up: the client sees a gap and asks as well, also when the request here
+				// comes too soon after the last one, and its numbers stay the encoder's.
 				if let PixelForgeError::BufferOverflow { written, capacity } = &e {
 					tracing::warn!(
 						written,
 						capacity,
 						"Encoded frame overflowed bitstream buffer; requesting IDR"
 					);
-					let _ = idr_tx.send(());
 				} else {
-					tracing::warn!("Failed to read back encoded frame: {e}");
+					tracing::warn!("Failed to read back encoded frame: {e}; requesting IDR");
 				}
+				frame_number += 1;
+				lost_key_frames.ask(std::time::Instant::now());
 				continue;
 			},
 		};
@@ -521,10 +547,8 @@ async fn run_packet_consumer(
 		// The DVR keeps the frame as the encoder wrote it, and asks for keyframes to start clips on.
 		if let Some(tap) = &ctx.dvr
 			&& tap.video(frame_context.created_at, packet.key_frame, &packet.data)
-			&& dvr_asked.is_none_or(|asked| asked.elapsed() >= std::time::Duration::from_millis(500))
 		{
-			dvr_asked = Some(std::time::Instant::now());
-			let _ = idr_tx.send(());
+			dvr_key_frames.ask(std::time::Instant::now());
 		}
 
 		// GPU hardware time and submit-to-bitstream-ready wall time come from
@@ -1148,6 +1172,19 @@ mod tests {
 		}
 		assert_eq!(super::virtual_buffer_size_ms(59_940), 17);
 		assert_eq!(super::virtual_buffer_size_ms(144_000), 7);
+	}
+
+	#[test]
+	fn lost_frames_do_not_each_ask_for_a_key_frame() {
+		let (idr_tx, mut idr_rx) = tokio::sync::broadcast::channel(16);
+		let mut requests = super::KeyFrameRequests { idr_tx, asked: None };
+		let start = std::time::Instant::now();
+		// A second of frames that all fail.
+		for n in 0..60 {
+			requests.ask(start + std::time::Duration::from_secs(1) * n / 60);
+		}
+		let asked = std::iter::from_fn(|| idr_rx.try_recv().ok()).count();
+		assert_eq!(asked, 2);
 	}
 
 	#[test]
