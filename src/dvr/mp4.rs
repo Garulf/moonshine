@@ -464,8 +464,25 @@ impl<'a> Reader<'a> {
 	}
 }
 
+/// The channel mapping family and table of `layout`, whose mapping is in the order the sound is
+/// captured in: FL FR FC LFE RL RR SL SR. Family 1 wants Vorbis' order.
+fn channel_mapping(layout: &OpusLayout) -> (u8, Vec<u8>) {
+	let mapping = &layout.mapping[..usize::from(layout.channels).min(layout.mapping.len())];
+	let captured: &[usize] = match mapping.len() {
+		0..=2 => return (1, mapping.to_vec()),
+		// FL FC FR RL RR LFE
+		6 => &[0, 2, 1, 4, 5, 3],
+		// FL FC FR SL SR RL RR LFE
+		8 => &[0, 2, 1, 6, 7, 4, 5, 3],
+		// No order is defined for the others.
+		_ => return (255, mapping.to_vec()),
+	};
+	(1, captured.iter().map(|&channel| mapping[channel]).collect())
+}
+
 fn audio_trak(layout: &OpusLayout, track: &Track) -> Trak {
 	let table = layout.channels > 2 || layout.streams != 1;
+	let (family, channel_mapping) = channel_mapping(layout);
 	let sample_entry = Opus {
 		audio: Audio {
 			data_reference_index: 1,
@@ -478,11 +495,11 @@ fn audio_trak(layout: &OpusLayout, track: &Track) -> Trak {
 			pre_skip: 312,
 			input_sample_rate: AUDIO_TIMESCALE,
 			output_gain: 0,
-			channel_mapping: table.then(|| OpusChannelMapping {
-				family: 1,
+			channel_mapping: table.then_some(OpusChannelMapping {
+				family,
 				stream_count: layout.streams,
 				coupled_count: layout.coupled_streams,
-				channel_mapping: layout.mapping[..usize::from(layout.channels).min(layout.mapping.len())].to_vec(),
+				channel_mapping,
 			}),
 		},
 		btrt: None,
@@ -1031,6 +1048,34 @@ mod tests {
 		let (_, config) = Config::new(Codec::Av1, &key).unwrap().encode().unwrap();
 		assert_eq!(&config[..4], &[0x81, 0x08, 0x0C, 0]);
 		assert_eq!(without_temporal_delimiters(&key).len(), key.len() - 2);
+	}
+
+	#[test]
+	fn surround_channels_are_in_the_order_of_their_family() {
+		let written = |channels: u8, streams, coupled_streams, mapping: &[u8]| {
+			let layout = OpusLayout {
+				channels,
+				streams,
+				coupled_streams,
+				mapping: mapping.to_vec(),
+			};
+			let trak = audio_trak(&layout, &Track::default());
+			let Some(mp4_atom::Codec::Opus(opus)) = trak.mdia.minf.stbl.stsd.codecs.into_iter().next() else {
+				panic!("not an Opus track");
+			};
+			opus.dops
+				.channel_mapping
+				.map(|table| (table.family, table.channel_mapping))
+		};
+		assert_eq!(written(2, 1, 1, &[0, 1]), None);
+		assert_eq!(written(6, 4, 2, &[0, 1, 4, 5, 2, 3]), Some((1, vec![0, 4, 1, 2, 3, 5])));
+		assert_eq!(written(6, 6, 0, &[0, 1, 2, 3, 4, 5]), Some((1, vec![0, 2, 1, 4, 5, 3])));
+		assert_eq!(
+			written(8, 8, 0, &[0, 1, 2, 3, 4, 5, 6, 7]),
+			Some((1, vec![0, 2, 1, 6, 7, 4, 5, 3]))
+		);
+		let order: Vec<u8> = (0..12).collect();
+		assert_eq!(written(12, 8, 4, &order), Some((255, order.clone())));
 	}
 
 	#[test]
