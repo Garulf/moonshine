@@ -105,8 +105,14 @@ impl OutageTracker {
 		let now = Instant::now();
 		if let Some(e) = &outcome.error {
 			if self.failed(now) {
+				let advice = if e.raw_os_error() == Some(libc::EMSGSIZE) {
+					" The packets are larger than the network carries: set a smaller `max_packet_size` in \
+					 `[stream.video]`."
+				} else {
+					""
+				};
 				tracing::warn!(
-					"Failed to send video packets to {addr}: {e}. This is not repeated until sending works."
+					"Failed to send video packets to {addr}: {e}.{advice} This is not repeated until sending works."
 				);
 			}
 		} else if let Some(outage) = self.succeeded(now) {
@@ -157,6 +163,8 @@ impl UdpGsoSocket {
 			.map_err(|e| tracing::error!("Failed to bind to UDP socket: {e}"))?;
 		let udp_state = UdpSocketState::new(UdpSockRef::from(&socket))
 			.map_err(|e| tracing::error!("Failed to initialize UDP socket state: {e}"))?;
+		// quinn-udp refuses fragments, but a client's packets can be larger than a VPN carries.
+		crate::network_link::allow_fragments(&socket);
 		let max_gso_segments = udp_state.max_gso_segments();
 		if max_gso_segments > 1 {
 			tracing::debug!("GSO enabled, max segments: {max_gso_segments}");
@@ -324,9 +332,10 @@ impl UdpGsoSocket {
 			.await
 	}
 
-	/// Stop using GSO if `error` is how the kernel reports that a network card can't do it.
+	/// Stop using GSO if `error` is how the kernel reports that a network card can't do it, or that
+	/// a segment is larger than the network carries: it never splits segments into fragments.
 	fn remember_gso_rejection(&self, error: &std::io::Error) {
-		if matches!(error.raw_os_error(), Some(libc::EIO | libc::EINVAL))
+		if matches!(error.raw_os_error(), Some(libc::EIO | libc::EINVAL | libc::EMSGSIZE))
 			&& self.max_gso_segments.swap(1, Ordering::Relaxed) > 1
 		{
 			tracing::info!("Sending video packets one by one from now on: segmentation offload failed with {error}");
@@ -444,6 +453,56 @@ mod tests {
 		let outcome = socket.send_batch(&batch, "127.0.0.1:0".parse().unwrap()).await;
 		assert!(outcome.fallback_chunks > 0);
 		assert_eq!(socket.max_gso_segments.load(Ordering::Relaxed), 1);
+	}
+
+	fn option(socket: &UdpGsoSocket, level: libc::c_int, name: libc::c_int) -> libc::c_int {
+		use std::os::fd::AsRawFd;
+		let mut value: libc::c_int = -1;
+		let mut length = size_of::<libc::c_int>() as libc::socklen_t;
+		let read = unsafe {
+			libc::getsockopt(
+				socket.socket.as_raw_fd(),
+				level,
+				name,
+				(&raw mut value).cast(),
+				&raw mut length,
+			)
+		};
+		assert_eq!(read, 0, "{}", std::io::Error::last_os_error());
+		value
+	}
+
+	#[tokio::test]
+	async fn only_jumbo_packets_refuse_fragments() {
+		let socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
+		let discover = |socket| option(socket, libc::IPPROTO_IP, libc::IP_MTU_DISCOVER);
+		assert_eq!(discover(&socket), libc::IP_PMTUDISC_DONT);
+		socket.refuse_fragments();
+		assert_eq!(discover(&socket), libc::IP_PMTUDISC_DO);
+
+		// Not every machine has IPv6.
+		let Ok(socket) = UdpGsoSocket::new("::1", 0).await else {
+			return;
+		};
+		let discover = |socket| {
+			(
+				option(socket, libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER),
+				option(socket, libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG),
+			)
+		};
+		assert_eq!(discover(&socket), (libc::IPV6_PMTUDISC_DONT, 0));
+		socket.refuse_fragments();
+		assert_eq!(discover(&socket), (libc::IPV6_PMTUDISC_DO, 1));
+	}
+
+	#[tokio::test]
+	async fn gso_is_given_up_for_segments_larger_than_the_network_carries() {
+		let socket = UdpGsoSocket::new("127.0.0.1", 0).await.unwrap();
+		for (error, segments) in [(libc::ENOBUFS, 64), (libc::EMSGSIZE, 1)] {
+			socket.max_gso_segments.store(64, Ordering::Relaxed);
+			socket.remember_gso_rejection(&std::io::Error::from_raw_os_error(error));
+			assert_eq!(socket.max_gso_segments.load(Ordering::Relaxed), segments);
+		}
 	}
 
 	#[tokio::test]

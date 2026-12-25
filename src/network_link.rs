@@ -68,8 +68,22 @@ pub fn is_jumbo(size: usize) -> bool {
 /// Send datagrams of `socket` whole or not at all, so a path that cannot carry them shows as loss
 /// and not as fragments.
 pub fn refuse_fragments(socket: &impl std::os::fd::AsRawFd) {
+	set_fragments(socket, libc::IP_PMTUDISC_DO, libc::IPV6_PMTUDISC_DO, 1);
+}
+
+/// Send datagrams of `socket` that are larger than the path carries, such as a VPN's, in fragments.
+pub fn allow_fragments(socket: &impl std::os::fd::AsRawFd) {
+	set_fragments(socket, libc::IP_PMTUDISC_DONT, libc::IPV6_PMTUDISC_DONT, 0);
+}
+
+fn set_fragments(
+	socket: &impl std::os::fd::AsRawFd,
+	discover_v4: libc::c_int,
+	discover_v6: libc::c_int,
+	refuse_v6: libc::c_int,
+) {
 	let set = |level: libc::c_int, option: libc::c_int, value: libc::c_int| {
-		// SAFETY: the descriptor is an open socket, and both options take a c_int.
+		// SAFETY: the descriptor is an open socket, and all the options take a c_int.
 		unsafe {
 			libc::setsockopt(
 				socket.as_raw_fd(),
@@ -81,11 +95,16 @@ pub fn refuse_fragments(socket: &impl std::os::fd::AsRawFd) {
 		}
 	};
 	// The one of the socket's other family fails, and does not matter.
-	let v4 = set(libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, libc::IP_PMTUDISC_DO);
-	let v6 = set(libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER, libc::IPV6_PMTUDISC_DO);
+	let v4 = set(libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, discover_v4);
+	let v6 = set(libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER, discover_v6);
 	if v4 != 0 && v6 != 0 {
-		tracing::debug!("Failed to refuse fragments: {}", std::io::Error::last_os_error());
+		tracing::debug!(
+			"Failed to set how packets are fragmented: {}",
+			std::io::Error::last_os_error()
+		);
 	}
+	// IPv6 refuses fragments by this option too, whatever the other one says.
+	set(libc::IPPROTO_IPV6, libc::IPV6_DONTFRAG, refuse_v6);
 }
 
 #[cfg(test)]
