@@ -7,7 +7,7 @@ use manager::{SessionSettings, SessionShutdownReason};
 use tokio::sync::watch;
 
 use crate::gpu::GpuContext;
-use crate::sandbox::SandboxConfig;
+use crate::sandbox::{PostRuns, SandboxConfig};
 use crate::session::compositor::CompositorConfig;
 use crate::session::stream::StartSignal;
 use crate::session::stream::audio::AudioChannels;
@@ -168,6 +168,7 @@ pub(crate) struct InitializedSession {
 	hdr_metadata_rx: watch::Receiver<HdrModeState>,
 	stop: ShutdownManager<SessionShutdownReason>,
 	sandbox: SandboxConfig,
+	post_runs: PostRuns,
 }
 
 impl InitializedSession {
@@ -181,6 +182,7 @@ impl InitializedSession {
 		stop: ShutdownManager<SessionShutdownReason>,
 		stats_tx: StatsSender,
 		input_permissions: Arc<AtomicU32>,
+		post_runs: PostRuns,
 	) -> Result<Self, ()> {
 		let SessionSettings {
 			compositor: compositor_config,
@@ -260,6 +262,7 @@ impl InitializedSession {
 			hdr_metadata_rx,
 			stop,
 			sandbox,
+			post_runs,
 		})
 	}
 
@@ -280,6 +283,7 @@ impl InitializedSession {
 			hdr_metadata_rx,
 			stop,
 			sandbox,
+			post_runs,
 		} = self;
 
 		let launched_compositor = compositor.launch()?;
@@ -308,6 +312,7 @@ impl InitializedSession {
 				.chain(context.extensions.display_scale.into_iter().flat_map(scale_envs))
 				.collect(),
 				sandbox,
+				post_runs,
 				session_name,
 				device_name,
 				gamepads: context.gamepads,

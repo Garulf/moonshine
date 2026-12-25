@@ -14,7 +14,7 @@ use crate::ShutdownReason;
 use crate::clients::Permissions;
 use crate::config::Config;
 use crate::gpu::GpuContext;
-use crate::sandbox::SandboxConfig;
+use crate::sandbox::{PostRuns, SandboxConfig};
 use crate::session::browser::{BrowserStream, BrowserStreamRequest};
 use crate::session::compositor::CompositorConfig;
 use crate::session::guest_list::{self, Admission, Answer, GuestList, ListError, refusal};
@@ -212,6 +212,9 @@ struct SessionManagerInner {
 	/// USB forwarding, for the owner.
 	usb: Option<Arc<crate::usb::UsbHost>>,
 
+	/// The post commands of the sessions' applications.
+	post_runs: PostRuns,
+
 	/// Shutdown manager for the entire application.
 	shutdown: ShutdownManager<ShutdownReason>,
 
@@ -342,6 +345,7 @@ impl SessionManager {
 			last_failures: HashMap::new(),
 			dvr: None,
 			usb: None,
+			post_runs: PostRuns::new(shutdown.clone()),
 			shutdown,
 			_trigger_token: trigger_token,
 			_delay_token: delay_token,
@@ -550,6 +554,7 @@ impl SessionManager {
 			stop.clone(),
 			guard.stats_tx.clone(),
 			input_permissions.clone(),
+			guard.post_runs.clone(),
 		)
 		.await;
 		let Ok(session) = session else {

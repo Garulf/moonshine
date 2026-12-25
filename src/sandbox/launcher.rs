@@ -33,7 +33,7 @@ use async_shutdown::ShutdownManager;
 
 use super::device_helper::{HOSTDEV, READY, SOCKET_FD};
 use super::devices::{DeviceTask, HeldStart};
-use super::host_commands::HostCommands;
+use super::host_commands::{HostCommands, PostRun, PostRuns};
 use super::hostdev::Entry;
 use super::init::{GO_FD, InitSpec, READY_FD};
 use super::uinput_proxy::UinputProxy;
@@ -83,6 +83,8 @@ pub(crate) struct LaunchSpec<'a> {
 	pub working_directory: Option<String>,
 	pub pre_commands: &'a [Vec<String>],
 	pub post_commands: &'a [Vec<String>],
+	/// The post commands of the session manager's applications.
+	pub post_runs: PostRuns,
 	pub stdout: &'a Option<String>,
 	pub stderr: &'a Option<String>,
 	/// Whether the application also gets the computer's own controllers.
@@ -121,11 +123,15 @@ pub(crate) struct SandboxedApplication {
 struct PostCommands {
 	host: HostCommands,
 	commands: Vec<Vec<String>>,
+	/// `None` without commands.
+	run: Option<PostRun>,
 }
 
 impl Drop for PostCommands {
 	fn drop(&mut self) {
-		self.host.spawn_post(std::mem::take(&mut self.commands));
+		if let Some(run) = self.run.take() {
+			self.host.spawn_post(std::mem::take(&mut self.commands), run);
+		}
 	}
 }
 
@@ -156,9 +162,13 @@ impl SandboxedApplication {
 			stdout: spec.stdout.clone(),
 			stderr: spec.stderr.clone(),
 		};
+		if !spec.pre_commands.is_empty() {
+			spec.post_runs.wait_until_done().await;
+		}
 		let post_commands = PostCommands {
 			host: host_commands.clone(),
 			commands: spec.post_commands.to_vec(),
+			run: (!spec.post_commands.is_empty()).then(|| spec.post_runs.expect_run()),
 		};
 		host_commands.run_pre(spec.pre_commands).await?;
 
@@ -1206,6 +1216,7 @@ mod tests {
 			working_directory: None,
 			pre_commands: &[],
 			post_commands: &[],
+			post_runs: PostRuns::new(ShutdownManager::new()),
 			stdout: &None,
 			stderr: &None,
 			host_gamepads: false,

@@ -32,6 +32,7 @@ mod suspend;
 mod uinput_proxy;
 mod user_manager;
 
+pub(crate) use host_commands::PostRuns;
 pub(crate) use launcher::{LaunchSpec, SandboxedApplication};
 pub(crate) use suspend::Suspender;
 
@@ -231,6 +232,7 @@ pub async fn run_test_sandbox(
 			working_directory: None,
 			pre_commands,
 			post_commands,
+			post_runs: PostRuns::new(async_shutdown::ShutdownManager::new()),
 			stdout: &inherit,
 			stderr: &inherit,
 			host_gamepads,

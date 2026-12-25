@@ -209,7 +209,7 @@ impl ApplicationConfig {
 	}
 }
 
-use crate::sandbox::{SandboxConfig, SandboxedApplication};
+use crate::sandbox::{PostRuns, SandboxConfig, SandboxedApplication};
 use crate::session::manager::SessionShutdownReason;
 
 const SYSTEMD_BUS: &str = "org.freedesktop.systemd1";
@@ -233,6 +233,8 @@ pub(crate) struct ApplicationContext {
 	pub extra_env: HashMap<String, String>,
 	/// The sandbox settings for this session.
 	pub sandbox: SandboxConfig,
+	/// The post commands of the session manager's applications.
+	pub post_runs: PostRuns,
 	/// Names the session.
 	pub session_name: String,
 	/// Names the session's input devices (see [`crate::sandbox::unique_device_name`]).
@@ -285,6 +287,7 @@ impl Application {
 				working_directory,
 				pre_commands: &config.pre_command,
 				post_commands: &config.post_command,
+				post_runs: context.post_runs,
 				stdout: &config.stdout,
 				stderr: &config.stderr,
 				host_gamepads: config.host_gamepads,
@@ -512,6 +515,8 @@ mod tests {
 	}
 
 	use super::{ApplicationConfig, ApplicationContext, make_envs, resolve_working_directory};
+	use crate::sandbox::PostRuns;
+	use async_shutdown::ShutdownManager;
 	use std::collections::{BTreeMap, HashMap};
 	use std::path::{Path, PathBuf};
 
@@ -543,6 +548,7 @@ mod tests {
 			compositor_env: Vec::new(),
 			extra_env: HashMap::new(),
 			sandbox: Default::default(),
+			post_runs: PostRuns::new(ShutdownManager::new()),
 			session_name: "moonshine".to_string(),
 			device_name: "moonshine".to_string(),
 			gamepads: 0,
