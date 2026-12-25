@@ -289,7 +289,7 @@ const SETTINGS: &[SettingSpec] = &[
 		INPUT,
 		"Keyboard layout",
 		"XKB layout for the stream, for example us or de. Empty uses the host's layout.",
-		Kind::Text,
+		Kind::OptionalText,
 		Effect::NextStream,
 	),
 	bounded(
@@ -2539,6 +2539,16 @@ MANGOHUD = "1"
 		);
 		assert!(validate_setting(rate_control, Value::from("abr")).is_err());
 		assert!(validate_setting(rate_control, Value::from(1)).is_err());
+	}
+
+	#[test]
+	fn the_keyboard_layout_can_be_cleared() {
+		let layout = SETTINGS.iter().find(|spec| spec.key == "keyboard_layout").unwrap();
+		let value = validate_setting(layout, Value::from("")).unwrap();
+		let mut document: DocumentMut = "[compositor.keyboard]\nlayout = \"de\"\n".parse().unwrap();
+		set_setting(&mut document, layout, value);
+		let config: Config = toml::from_str(&document.to_string()).unwrap();
+		assert_eq!(config.compositor.keyboard.layout, "");
 	}
 
 	#[test]
