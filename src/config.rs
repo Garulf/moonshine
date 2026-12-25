@@ -182,9 +182,9 @@ impl Config {
 	#[allow(clippy::result_unit_err)]
 	pub fn read_from_file<P: AsRef<Path>>(file: P) -> Result<Config, ()> {
 		let config =
-			std::fs::read_to_string(file).map_err(|e| tracing::warn!("Failed to open configuration file: {e}"))?;
+			std::fs::read_to_string(file).map_err(|e| tracing::error!("Failed to open configuration file: {e}"))?;
 		let config: Config =
-			toml::from_str(&config).map_err(|e| tracing::warn!("Failed to parse configuration file: {e}"))?;
+			toml::from_str(&config).map_err(|e| tracing::error!("Failed to parse configuration file: {e}"))?;
 
 		Ok(config)
 	}
@@ -225,12 +225,12 @@ impl Config {
 	fn resolve_paths(&mut self) -> Result<(), ()> {
 		let cert_path = self.webserver.certificate.to_string_lossy().to_string();
 		let cert_path =
-			shellexpand::full(&cert_path).map_err(|e| tracing::warn!("Failed to expand certificate path: {e}"))?;
+			shellexpand::full(&cert_path).map_err(|e| tracing::error!("Failed to expand certificate path: {e}"))?;
 		self.webserver.certificate = cert_path.to_string().into();
 
 		let private_key_path = self.webserver.private_key.to_string_lossy().to_string();
 		let private_key_path = shellexpand::full(&private_key_path)
-			.map_err(|e| tracing::warn!("Failed to expand private key path: {e}"))?;
+			.map_err(|e| tracing::error!("Failed to expand private key path: {e}"))?;
 		self.webserver.private_key = private_key_path.to_string().into();
 
 		for path in [&mut self.ui.certificate, &mut self.ui.private_key]
@@ -238,14 +238,14 @@ impl Config {
 			.flatten()
 		{
 			let expanded = shellexpand::full(&path.to_string_lossy())
-				.map_err(|e| tracing::warn!("Failed to expand control panel certificate path: {e}"))?
+				.map_err(|e| tracing::error!("Failed to expand control panel certificate path: {e}"))?
 				.to_string();
 			*path = expanded.into();
 		}
 
 		if let Some(socket) = &self.stats.socket {
 			let path = shellexpand::full(&socket.to_string_lossy())
-				.map_err(|e| tracing::warn!("Failed to expand statistics socket path: {e}"))?
+				.map_err(|e| tracing::error!("Failed to expand statistics socket path: {e}"))?
 				.to_string();
 			self.stats.socket = Some(path.into());
 		}
