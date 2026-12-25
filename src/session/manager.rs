@@ -766,6 +766,24 @@ impl SessionManager {
 		true
 	}
 
+	/// Device `fingerprint` is no longer paired: everything it has beside the owner's stream ends,
+	/// from its question to join to its streams.
+	pub(crate) async fn remove_guest(&self, fingerprint: &str) {
+		let mut guard = self.inner.lock().await;
+		guard.guest_list.forget(fingerprint);
+		let Some(active) = guard.session.as_mut().and_then(CurrentSession::active_mut) else {
+			return;
+		};
+		active.guest_handshake.take_if(|guest| guest.fingerprint == fingerprint);
+		while let Some(link) = active
+			.guest_of(fingerprint)
+			.or_else(|| active.second_screen_of(fingerprint))
+		{
+			tracing::info!("Guest {} leaves the game: its device is no longer paired.", link.name);
+			link.end(SessionShutdownReason::GuestRemoved);
+		}
+	}
+
 	/// The bitrate of the second screen of the device of `caller`, while it streams.
 	pub(crate) async fn second_screen_bitrate(
 		&self,

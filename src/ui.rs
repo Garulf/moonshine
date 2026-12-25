@@ -1799,6 +1799,8 @@ impl Backend for UiBackend {
 					Ok(true) => {
 						if streaming {
 							let _ = self.session_manager.stop_session().await;
+						} else {
+							self.session_manager.remove_guest(&fingerprint).await;
 						}
 						Ok("The device is unpaired.".to_string())
 					},

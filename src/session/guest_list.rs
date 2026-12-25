@@ -386,6 +386,17 @@ impl GuestList {
 		Ok(fingerprint)
 	}
 
+	/// Device `fingerprint` is no longer paired: its place and its question end.
+	pub(crate) fn forget(&mut self, fingerprint: &str) {
+		self.places.retain(|place| place.fingerprint != fingerprint);
+		let asked = self
+			.waiting
+			.extract_if(.., |waiting| waiting.fingerprint == fingerprint);
+		for waiting in asked {
+			let _ = waiting.answer.send(Answer::Refused(refusal::DENIED));
+		}
+	}
+
 	/// Change what guest `id` may do. Returns its place.
 	pub(crate) fn set_permission(&mut self, id: u32, permission: GuestPermission) -> Result<&Place, ListError> {
 		let place = self
@@ -471,6 +482,24 @@ mod tests {
 			panic!("off joins");
 		};
 		assert_eq!(id, 2);
+	}
+
+	#[test]
+	fn a_forgotten_device_loses_its_place_and_its_question() {
+		let mut list = GuestList::default();
+		admit(&mut list, GuestJoin::Allow, "a");
+		admit(&mut list, GuestJoin::Allow, "b");
+		let Admission::Wait { answer: mut asked, .. } = admit(&mut list, GuestJoin::Ask, "c") else {
+			panic!("ask waits");
+		};
+		list.forget("a");
+		list.forget("c");
+		assert_eq!(asked.try_recv(), Ok(Answer::Refused(refusal::DENIED)));
+		assert!(list.waiting().is_empty());
+		let left: Vec<_> = list.places().iter().map(|place| place.fingerprint.as_str()).collect();
+		assert_eq!(left, ["b"]);
+		// It may pair again, and then ask again.
+		assert!(!list.is_blocked("a"));
 	}
 
 	#[test]
