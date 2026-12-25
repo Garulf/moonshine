@@ -452,6 +452,10 @@ async fn handle<B: Backend>(
 		(&Method::GET, "/control.js") => {
 			asset(include_bytes!("../assets/control.js"), "text/javascript; charset=utf-8")
 		},
+		(&Method::GET, "/stream-input.js") => asset(
+			include_bytes!("../assets/stream-input.js"),
+			"text/javascript; charset=utf-8",
+		),
 		(&Method::GET, "/stream-pad.js") => asset(
 			include_bytes!("../assets/stream-pad.js"),
 			"text/javascript; charset=utf-8",

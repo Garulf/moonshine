@@ -11,6 +11,7 @@
 // play.js opens a stream with `window.MoonshineStream.open(...)`.
 
 import { FrameShards, parseVideoDatagram } from "/fec.js";
+import { mouseButtonChanges } from "/stream-input.js";
 import { OnScreenPad } from "/stream-pad.js";
 import { ExtensionControl } from "/control.js";
 
@@ -360,6 +361,7 @@ class Player {
     this.closed = false;
     this.held = new Set();
     this.buttons = new Set();
+    this.mouseButtons = 0; // MouseEvent.buttons of the last mouse event.
     this.pads = new Map(); // gamepad.index (or "screen", the on-screen controller) -> { slot, state }
     this.stats = { frames: 0, lost: 0, recovered: 0, bytes: 0, decodeMs: [], receiveMs: [], rtt: null, since: performance.now(), keyRequests: 0, recoveries: 0 };
     this.totals = { frames: 0, audioPackets: 0 };
@@ -1164,29 +1166,9 @@ class Player {
     const locked = document.pointerLockElement === this.view;
 
     if (phase === "move") {
-      if (locked) {
-        // The browser gives the motion in CSS pixels: scale it to stream pixels, as for the
-        // absolute position, so that the mouse moves as fast as without capture. The fractions
-        // carry over, so that slow motion is not lost.
-        const scale = this.streamScale();
-        if (!Number.isFinite(scale)) return;
-        const rest = this.motionRest ??= { x: 0, y: 0 };
-        rest.x += e.movementX * scale;
-        rest.y += e.movementY * scale;
-        const dx = Math.trunc(rest.x), dy = Math.trunc(rest.y);
-        rest.x -= dx;
-        rest.y -= dy;
-        if (!dx && !dy) return;
-        const { buffer, view } = packet(INPUT.mouseRelative, 4);
-        view.setInt16(4, clamp16(dx), false);
-        view.setInt16(6, clamp16(dy), false);
-        this.sendInput(buffer);
-      } else {
-        this.sendAbsolute(e);
-      }
-      return;
+      if (locked) this.sendRelative(e);
+      else this.sendAbsolute(e);
     }
-
     if (phase === "down" && !locked && e.button === 0 && this.view.requestPointerLock) {
       // The first click captures the mouse; games need relative motion. Raw motion (the default)
       // has no acceleration of this device, for exact aim in games.
@@ -1194,13 +1176,37 @@ class Player {
       const lock = this.options.rawMouse === false ? this.view.requestPointerLock() : this.view.requestPointerLock({ unadjustedMovement: true });
       if (lock?.catch) lock.catch(() => this.view.requestPointerLock());
     }
-    const button = [1, 2, 3, 4, 5][e.button];
-    if (button === undefined || phase === "cancel") return;
-    if (phase === "down") this.buttons.add(button); else if (!this.buttons.delete(button)) return;
-    const { buffer, view } = packet(phase === "down" ? INPUT.buttonDown : INPUT.buttonUp, 1);
-    view.setUint8(4, button);
+    this.sendMouseButtons(e, phase);
+    if (phase === "down" || phase === "up") e.preventDefault();
+  }
+
+  /// Browsers send pointerdown for the first button and pointerup for the last one. The buttons
+  /// in between come as pointermove.
+  sendMouseButtons(e, phase) {
+    const before = phase === "down" ? 0 : this.mouseButtons;
+    this.mouseButtons = e.buttons;
+    // Without a pointerdown here, the button was pressed outside the picture.
+    if (phase === "move" && !before) return;
+    for (const { button, down } of mouseButtonChanges(before, e.buttons)) this.mouseButton(down, button);
+  }
+
+  sendRelative(e) {
+    // The browser gives the motion in CSS pixels: scale it to stream pixels, as for the
+    // absolute position, so that the mouse moves as fast as without capture. The fractions
+    // carry over, so that slow motion is not lost.
+    const scale = this.streamScale();
+    if (!Number.isFinite(scale)) return;
+    const rest = this.motionRest ??= { x: 0, y: 0 };
+    rest.x += e.movementX * scale;
+    rest.y += e.movementY * scale;
+    const dx = Math.trunc(rest.x), dy = Math.trunc(rest.y);
+    rest.x -= dx;
+    rest.y -= dy;
+    if (!dx && !dy) return;
+    const { buffer, view } = packet(INPUT.mouseRelative, 4);
+    view.setInt16(4, clamp16(dx), false);
+    view.setInt16(6, clamp16(dy), false);
     this.sendInput(buffer);
-    e.preventDefault();
   }
 
   sendAbsolute(e) {
