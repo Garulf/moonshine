@@ -1,6 +1,10 @@
 use std::os::unix::io::OwnedFd;
+use std::time::Duration;
 
 use zbus::Connection;
+
+/// How long to wait for logind: the start of the streams waits for it.
+const LOGIND_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Holds a logind sleep-inhibit file descriptor for the lifetime of a session.
 ///
@@ -22,6 +26,18 @@ impl SleepInhibitor {
 	/// is not in the `moonshine` group, or the polkit rule is missing). This is
 	/// non-fatal: streaming still works, the host may just suspend.
 	pub async fn acquire() -> Option<Self> {
+		tokio::time::timeout(LOGIND_TIMEOUT, Self::request())
+			.await
+			.unwrap_or_else(|_| {
+				tracing::warn!(
+					"Sleep inhibit unavailable: logind did not answer in {} seconds. Streaming continues, but the host may suspend.",
+					LOGIND_TIMEOUT.as_secs()
+				);
+				None
+			})
+	}
+
+	async fn request() -> Option<Self> {
 		let conn = match Connection::system().await {
 			Ok(conn) => conn,
 			Err(e) => {
