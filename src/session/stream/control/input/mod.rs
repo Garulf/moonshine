@@ -423,6 +423,17 @@ impl InputHandler {
 		}
 	}
 
+	/// Let go of everything held on the gamepads, without waiting for their handler: it can be busy
+	/// making a pad.
+	fn release_gamepads(&self) {
+		if let Err(mpsc::error::TrySendError::Full(release)) = self.gamepad_tx.try_send(GamepadMessage::ReleaseAll) {
+			let gamepad_tx = self.gamepad_tx.clone();
+			tokio::spawn(async move {
+				let _ = gamepad_tx.send(release).await;
+			});
+		}
+	}
+
 	/// Whether the client holds a key.
 	#[cfg(test)]
 	pub fn holds_a_key(&self) -> bool {
@@ -430,12 +441,16 @@ impl InputHandler {
 	}
 
 	/// Change the inputs a guest may send. A guest that may no longer use the keyboard or the
-	/// mouse lets go of what it holds, as if it left.
+	/// mouse lets go of what it holds, as if it left, and one that may no longer use its
+	/// controllers lets go of what it holds on those.
 	pub fn set_permissions(&self, permissions: u32) {
 		let before = self.permissions.swap(permissions, Ordering::Relaxed);
 		let taken = before & !permissions;
 		if taken & (Permissions::KEYBOARD | Permissions::MOUSE) != 0 {
 			self.leave();
+		}
+		if taken & Permissions::CONTROLLER != 0 {
+			self.release_gamepads();
 		}
 	}
 
@@ -1269,6 +1284,45 @@ fn second_screen_point(point: (f64, f64), screen: (f64, f64), stream: (u32, u32)
 #[cfg(test)]
 mod tests {
 	use super::InputEvent;
+
+	/// A guest's input handler whose gamepad messages come out of the receiver, which holds one.
+	fn guest(second_screen: bool) -> (super::InputHandler, super::mpsc::Receiver<super::GamepadMessage>) {
+		let (gamepad_tx, gamepad_rx) = super::mpsc::channel(1);
+		let handler = super::InputHandler {
+			compositor: super::CompositorInput::new(1920, 1080),
+			gamepad_tx,
+			permissions: super::Arc::new(super::AtomicU32::new(super::Permissions::INPUT)),
+			gamepad_config: Default::default(),
+			device_tag: "test".to_string(),
+			pointer: Default::default(),
+			client: super::Client::Guest {
+				id: 1,
+				stream: (1280, 720),
+				second_screen,
+			},
+			keys_down: Default::default(),
+			contacts: Default::default(),
+			trouble: Default::default(),
+		};
+		(handler, gamepad_rx)
+	}
+
+	#[tokio::test]
+	async fn a_guest_that_loses_its_controllers_lets_go_of_them() {
+		use super::{GamepadMessage, Permissions};
+		let (guest, mut gamepads) = guest(false);
+		guest.set_permissions(Permissions::CONTROLLER);
+		assert!(gamepads.try_recv().is_err(), "it keeps its controllers");
+
+		// Its gamepad handler is busy, and its queue is full.
+		let (feedback, _feedback_rx) = super::mpsc::channel(1);
+		let event = GamepadMessage::Event(InputEvent::GamepadEnableHaptics, feedback);
+		assert!(guest.gamepad_tx.try_send(event).is_ok());
+		guest.set_permissions(0);
+		assert!(matches!(gamepads.recv().await, Some(GamepadMessage::Event(..))));
+		let release = tokio::time::timeout(super::Duration::from_secs(5), gamepads.recv()).await;
+		assert!(matches!(release, Ok(Some(GamepadMessage::ReleaseAll))));
+	}
 
 	#[test]
 	fn a_second_screen_point_lands_on_the_second_output() {
