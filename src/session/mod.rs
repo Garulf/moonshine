@@ -266,10 +266,6 @@ impl InitializedSession {
 		})
 	}
 
-	pub(crate) fn context(&self) -> &SessionContext {
-		&self.context
-	}
-
 	/// Launch the session — starts the compositor and application, but does not start streams.
 	pub(crate) async fn launch(self) -> Result<LaunchedSession, ()> {
 		let Self {
@@ -345,10 +341,6 @@ pub(crate) struct LaunchedSession {
 }
 
 impl LaunchedSession {
-	pub(crate) fn context(&self) -> &SessionContext {
-		&self.context
-	}
-
 	#[allow(clippy::too_many_arguments)]
 	pub(crate) async fn start(
 		self,

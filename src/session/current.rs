@@ -32,6 +32,8 @@ pub(super) enum SessionState {
 pub(super) struct CurrentSession {
 	/// Tells this session from the next one, for a call that waited without the lock.
 	pub number: u64,
+	/// The session's application and parameters.
+	pub context: SessionContext,
 	pub state: SessionState,
 	/// Stops the session's compositor and streams.
 	pub stop: ShutdownManager<SessionShutdownReason>,
@@ -57,16 +59,6 @@ impl CurrentSession {
 	pub fn wait_for_play(&self, stream_timeout: u64) {
 		let deadline = Instant::now().checked_add(Duration::from_secs(stream_timeout));
 		self.play_deadline.send_replace(deadline);
-	}
-
-	/// The session's application and parameters, except while it changes its state.
-	pub fn context(&self) -> Option<&SessionContext> {
-		match &self.state {
-			SessionState::Initialized(session) => Some(session.context()),
-			SessionState::Launched { session, .. } => Some(session.context()),
-			SessionState::Active(active) => Some(active.context()),
-			SessionState::Changing => None,
-		}
 	}
 
 	pub fn phase(&self) -> SessionPhase {

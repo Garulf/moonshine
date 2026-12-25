@@ -32,7 +32,7 @@ const SESSION_SHUTDOWN_TIMEOUT_SECS: u64 = 10;
 pub enum SessionPhase {
 	/// Created; the compositor and application are not started yet.
 	Initialized,
-	/// The compositor and application run; the client has not started the streams yet.
+	/// The compositor and application start or run; the client has not started the streams yet.
 	Launched,
 	/// The streams run.
 	Active,
@@ -400,14 +400,14 @@ impl SessionManager {
 			return Err(());
 		};
 		match &mut current.state {
-			SessionState::Launched { session, announced } => {
+			SessionState::Launched { announced, .. } => {
 				tracing::debug!("Stream contexts received via RTSP ANNOUNCE.");
 				// The compositor renders at the size of `/launch`. A client that resumes the
 				// session can ask for another one, which the encoder must not expect.
-				(video.width, video.height) = session.context().resolution;
+				(video.width, video.height) = current.context.resolution;
 				// The DVR takes the owner's stream.
 				if let Some(dvr) = &inner.dvr {
-					dvr.tap_streams(&session.context().application.title, &mut video, &mut audio);
+					dvr.tap_streams(&current.context.application.title, &mut video, &mut audio);
 				}
 				*announced = Some(Box::new((video, audio)));
 				// The streams read the ciphers with the keys.
@@ -430,7 +430,7 @@ impl SessionManager {
 		let session = guard.session.as_ref()?;
 		Some(SessionStatus {
 			phase: session.phase(),
-			context: session.context()?.clone(),
+			context: session.context.clone(),
 			client: session.owner.clone(),
 			started: session.started,
 			stream: self.stats_tx.join().0,
@@ -499,10 +499,10 @@ impl SessionManager {
 		self.inner.lock().await.settings = settings;
 	}
 
-	/// Get the current session context if there is an active session; otherwise return `None`.
+	/// The context of the current session, also of one that still launches; `None` without one.
 	pub async fn get_session_context(&self) -> Result<Option<SessionContext>, ()> {
 		let guard = self.inner.lock().await;
-		Ok(guard.session.as_ref().and_then(|session| session.context()).cloned())
+		Ok(guard.session.as_ref().map(|session| session.context.clone()))
 	}
 
 	/// Wait until the last session has let go of its ports, but not longer than a stop may take.
@@ -548,7 +548,7 @@ impl SessionManager {
 		let session = InitializedSession::new(
 			guard.settings.clone(),
 			guard.address.clone(),
-			context,
+			context.clone(),
 			guard.session_name.clone(),
 			guard.gpu.clone(),
 			stop.clone(),
@@ -567,6 +567,7 @@ impl SessionManager {
 		let play_deadline = watch::Sender::new(None);
 		guard.session = Some(CurrentSession {
 			number,
+			context,
 			state: SessionState::Initialized(Box::new(session)),
 			watchdog: Some(spawn_session_watchdog(
 				self.inner.clone(),
@@ -1428,6 +1429,60 @@ mod tests {
 		deadline.send_replace(Some(last));
 		let passed = tokio::time::timeout(quiet, passed_deadline(&mut changes)).await;
 		assert_eq!(passed, Ok(last));
+	}
+
+	fn manager() -> SessionManager {
+		let settings = SessionSettings::from(&Config::default());
+		let address = "127.0.0.1".to_string();
+		SessionManager::new(settings, address, "test", GpuContext::new(), ShutdownManager::new()).unwrap()
+	}
+
+	/// A session whose compositor and application still start.
+	fn launching() -> CurrentSession {
+		let context = SessionContext {
+			application: crate::session::application::ApplicationConfig {
+				title: "Game".to_string(),
+				..Default::default()
+			},
+			application_id: 7,
+			resolution: (1280, 720),
+			refresh_rate: 60,
+			refresh_rate_millihz: 60_000,
+			keys: SessionKeys::new(vec![0; 16], 1),
+			audio_channels: Default::default(),
+			audio_channel_mask: 0,
+			surround_params: None,
+			hdr: false,
+			gamepads: 0,
+			extensions: Default::default(),
+		};
+		CurrentSession {
+			number: 1,
+			context,
+			state: SessionState::Changing,
+			stop: ShutdownManager::new(),
+			play_deadline: watch::Sender::new(None),
+			keys_tx: watch::Sender::new(SessionKeyData::new(vec![0; 16], 1)),
+			watchdog: None,
+			owner: None,
+			moved: None,
+			input_permissions: Arc::default(),
+			started: SystemTime::now(),
+		}
+	}
+
+	#[tokio::test]
+	async fn a_session_that_launches_is_there_for_everyone() {
+		let manager = manager();
+		assert!(manager.status().await.is_none());
+		manager.inner.lock().await.session = Some(launching());
+		let context = manager.get_session_context().await.unwrap();
+		assert_eq!(context.map(|context| context.application_id), Some(7));
+		let status = manager.status().await.expect("a session");
+		assert_eq!(status.phase, SessionPhase::Launched);
+		assert_eq!(status.context.application.title, "Game");
+		manager.stop_session().await.unwrap();
+		assert!(manager.status().await.is_none());
 	}
 
 	#[test]
