@@ -176,6 +176,34 @@ enum GamepadMessage {
 	Event(InputEvent, mpsc::Sender<FeedbackCommand>),
 	/// Let go of everything held on the gamepads. They stay plugged in.
 	ReleaseAll,
+	/// A client connected: the controllers that an earlier one identified are not its own.
+	NewClient,
+}
+
+/// What a controller's arrival does with the pad in its place.
+#[derive(Debug, PartialEq, Eq)]
+enum Arrival {
+	/// There is none: make one.
+	Create,
+	/// The pad prepared at launch is the controller's.
+	Take,
+	/// The pad stays. A client that resumed the session does not know that it has motion sensors.
+	Keep,
+	/// It is another kind of pad than the controller asks for: make a new one.
+	Replace,
+}
+
+impl Arrival {
+	/// For a controller that asks for a `wanted` pad. `current` is the kind of the pad in its place, and
+	/// whether that was prepared at launch and is not taken yet.
+	fn new(current: Option<(virtual_pad::ProfileKind, bool)>, wanted: virtual_pad::ProfileKind) -> Self {
+		match current {
+			None => Self::Create,
+			Some((kind, _)) if kind != wanted => Self::Replace,
+			Some((_, true)) => Self::Take,
+			Some((_, false)) => Self::Keep,
+		}
+	}
 }
 
 /// The fingers and the pen that a client has on the screen.
@@ -430,6 +458,12 @@ impl InputHandler {
 		if self.gamepad_tx.send(GamepadMessage::ReleaseAll).await.is_err() {
 			tracing::warn!("Failed to release the gamepads: the input handler stopped.");
 		}
+	}
+
+	/// The owner's device connected. Let go of what whoever streamed before it left held.
+	pub async fn client_connected(&self) {
+		self.release_all().await;
+		let _ = self.gamepad_tx.send(GamepadMessage::NewClient).await;
 	}
 
 	/// [`Self::release_all`] for a guest, which the control stream does not wait for.
@@ -770,6 +804,9 @@ struct GamepadSlot {
 	/// The virtual pad.
 	gamepad: Gamepad,
 
+	/// The virtual pad's kind.
+	profile: virtual_pad::ProfileKind,
+
 	/// Hold-to-Home button remap state machine.
 	remap: HoldToHome,
 
@@ -799,8 +836,6 @@ struct GamepadSlot {
 
 /// A pad made before its controller arrived: its feedback waits for the client.
 struct PreparedPad {
-	/// The pad's kind; an arrival that asks for another kind gets a new pad.
-	profile: virtual_pad::ProfileKind,
 	/// Where the pad's feedback goes once the controller arrives.
 	client: watch::Sender<Option<mpsc::Sender<FeedbackCommand>>>,
 }
@@ -809,7 +844,7 @@ impl PreparedPad {
 	/// A relay for the feedback of a pad whose client is not there yet: it keeps the requests for
 	/// motion events and drops the rest (rumble for nobody), and passes everything on once the
 	/// client is there.
-	fn relay(profile: virtual_pad::ProfileKind) -> (Self, mpsc::Sender<FeedbackCommand>) {
+	fn relay() -> (Self, mpsc::Sender<FeedbackCommand>) {
 		let (feedback_tx, mut feedback_rx) = mpsc::channel::<FeedbackCommand>(64);
 		let (client, mut client_rx) = watch::channel::<Option<mpsc::Sender<FeedbackCommand>>>(None);
 		tokio::task::spawn_local(async move {
@@ -854,7 +889,7 @@ impl PreparedPad {
 				}
 			}
 		});
-		(Self { profile, client }, feedback_tx)
+		(Self { client }, feedback_tx)
 	}
 }
 
@@ -877,6 +912,7 @@ impl GamepadSlot {
 		.await?;
 		Ok(Self {
 			gamepad,
+			profile: config.profile_for(info),
 			remap: HoldToHome::new(config),
 			feedback_tx,
 			index: info.index,
@@ -1001,7 +1037,7 @@ async fn run_gamepad_handler(
 			tracing::debug!("Not preparing a controller of an unknown kind: {controller:?}");
 			continue;
 		};
-		let (relay, feedback_tx) = PreparedPad::relay(gamepad_config.profile_for(&info));
+		let (relay, feedback_tx) = PreparedPad::relay();
 		if let Ok(mut slot) = GamepadSlot::new(
 			&info,
 			feedback_tx,
@@ -1030,6 +1066,10 @@ async fn run_gamepad_handler(
 					.for_each(GamepadSlot::release);
 				continue;
 			},
+			GamepadMessage::NewClient => {
+				identities = [None; 16];
+				continue;
+			},
 		};
 		match command {
 			InputEvent::ControllerIdentity(identity) => {
@@ -1050,31 +1090,31 @@ async fn run_gamepad_handler(
 					continue;
 				}
 
-				let needs_create = {
+				let profile = gamepad_config.profile_for(&gamepad);
+				let arrival = {
 					let mut gamepads = gamepads.lock().await;
-					// A pad prepared at launch: the controller takes it when it is the kind it
-					// asks for, and gets a new one otherwise.
-					let profile = gamepad_config.profile_for(&gamepad);
-					if let Some(slot) = gamepads[idx].as_mut()
-						&& let Some(prepared) = slot.prepared.as_ref()
-					{
-						if prepared.profile == profile {
-							slot.take(&feedback_tx);
-						} else {
-							tracing::info!(
-								index = idx,
-								"The controller is not the kind prepared at launch; replacing its pad."
-							);
-							gamepads[idx] = None;
-						}
+					let place = &mut gamepads[idx];
+					let current = place.as_ref().map(|slot| (slot.profile, slot.prepared.is_some()));
+					let arrival = Arrival::new(current, profile);
+					if arrival == Arrival::Replace {
+						tracing::info!(
+							index = idx,
+							"The controller is another kind than the pad in its place; replacing the pad."
+						);
+						*place = None;
 					}
-					if let Some(slot) = gamepads[idx].as_mut() {
+					if let Some(slot) = place {
+						// Does nothing for a pad that was not prepared at launch.
+						slot.take(&feedback_tx);
 						slot.gamepad.set_capabilities(&gamepad);
 					}
-					gamepads[idx].is_none()
+					arrival
 				};
 
-				if needs_create {
+				if arrival == Arrival::Keep {
+					gamepad::request_motion(profile, gamepad.index, &feedback_tx).await;
+				}
+				if matches!(arrival, Arrival::Create | Arrival::Replace) {
 					let new_slot = GamepadSlot::new(
 						&gamepad,
 						feedback_tx,
@@ -1344,6 +1384,19 @@ mod tests {
 			trouble: Default::default(),
 		};
 		(handler, gamepad_rx)
+	}
+
+	#[test]
+	fn an_arrival_replaces_only_a_pad_of_another_kind() {
+		use super::Arrival;
+		use super::virtual_pad::ProfileKind::{DualSense, XboxOne};
+		assert_eq!(Arrival::new(None, DualSense), Arrival::Create);
+		assert_eq!(Arrival::new(Some((DualSense, true)), DualSense), Arrival::Take);
+		assert_eq!(Arrival::new(Some((XboxOne, true)), DualSense), Arrival::Replace);
+		// The session's next client has another controller in the same place.
+		assert_eq!(Arrival::new(Some((XboxOne, false)), DualSense), Arrival::Replace);
+		// It has the same one, or the client repeats the arrival while it plays.
+		assert_eq!(Arrival::new(Some((DualSense, false)), DualSense), Arrival::Keep);
 	}
 
 	fn touch(event_kind: super::PointerEventKind) -> InputEvent {

@@ -615,18 +615,7 @@ impl Gamepad {
 			"Gamepad connected."
 		);
 
-		if kind.has_motion() {
-			// Ask the client for gyroscope and accelerometer events.
-			for motion_type in [MotionType::Acceleration, MotionType::Gyroscope] {
-				let _ = feedback_tx
-					.send(FeedbackCommand::EnableMotionEvent(EnableMotionEventCommand {
-						id,
-						report_rate: 100,
-						motion_type: motion_type as u8,
-					}))
-					.await;
-			}
-		}
+		request_motion(kind, info.index, &feedback_tx).await;
 
 		let touch_layout = TouchLayout::new(kind, info.has_capability(GamepadCapability::DualTouchpad));
 		let mut gamepad = Self {
@@ -764,6 +753,23 @@ impl Gamepad {
 				state.battery_percent = percentage.min(100);
 			}
 		});
+	}
+}
+
+/// Ask the client for the gyroscope and accelerometer events of its pad `index`, when its virtual pad
+/// has these sensors.
+pub(super) async fn request_motion(profile: ProfileKind, index: u8, feedback_tx: &mpsc::Sender<FeedbackCommand>) {
+	if !profile.has_motion() {
+		return;
+	}
+	for motion_type in [MotionType::Acceleration, MotionType::Gyroscope] {
+		let _ = feedback_tx
+			.send(FeedbackCommand::EnableMotionEvent(EnableMotionEventCommand {
+				id: u16::from(index),
+				report_rate: 100,
+				motion_type: motion_type as u8,
+			}))
+			.await;
 	}
 }
 

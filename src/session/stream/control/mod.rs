@@ -727,7 +727,7 @@ impl HeldInput {
 	/// The owner's device connected. Whoever streamed before it, a browser included, can have left
 	/// input held.
 	async fn connected(&mut self, input_handler: &InputHandler) {
-		input_handler.release_all().await;
+		input_handler.client_connected().await;
 		*self = Self::new(Instant::now());
 	}
 }
