@@ -12,12 +12,13 @@ use tokio::sync::{mpsc, oneshot};
 use super::FeedbackCommand;
 use crate::session::compositor::input::CompositorInput;
 use crate::session::stream::video::VideoStreamHandle;
+use crate::session::stream::video::block_report::{BlockReport, FEC_STATUS_MESSAGE};
 use crate::session::stream::video::client_fec::{FEC_REPORT_MESSAGE, FecReport};
 use crate::session::stream::video::congestion::{ArrivalReport, TRANSPORT_FEEDBACK_MESSAGE};
 use crate::session::stream::video::host_timing::{self, CLOCK_SYNC_MESSAGE, HOST_TIMING_MESSAGE};
 use crate::session::stream::video::http_bitrate::BitrateRequest;
 use crate::session::stream::video::link_notice::{self, LINK_NOTICE_MESSAGE, LinkNotices};
-use crate::session::stream::video::loss_pace::{FEC_STATUS_MESSAGE, LossPace};
+use crate::session::stream::video::loss_pace::LossPace;
 use crate::session::stream::video::pipeline_rates::{self, PIPELINE_RATES_MESSAGE, RateReports};
 use crate::session::stream::video::rate::{Outcome, RATE_CHANGE_MESSAGE, RateRequest, RateResult, Reason, Status};
 use crate::session::stream::video::rate_control::RateController;
@@ -96,7 +97,12 @@ impl StreamRequests {
 					self.video.apply_plan(&plan);
 				}
 			}),
-			FEC_STATUS_MESSAGE => self.loss_pace.report(body, now),
+			FEC_STATUS_MESSAGE => BlockReport::parse(body).map(|report| {
+				self.loss_pace.report(&report, now);
+				if let Some(plan) = self.rate.block_report(&report, now) {
+					self.video.apply_plan(&plan);
+				}
+			}),
 			PIPELINE_RATES_MESSAGE => pipeline_rates::parse_request(body).ok().map(|interval| {
 				tracing::debug!("Client asks for the pipeline's frame rates: {interval:?}.");
 				self.rate_reports = interval.map(|interval| RateReports::new(interval, self.video.counters(), now));
@@ -205,10 +211,16 @@ impl StreamRequests {
 	}
 
 	/// Send the messages that are due now: a link notice, the pipeline's frame rates, and the
-	/// pictures' times. Also update the pace after lost frames.
+	/// pictures' times. Also update the pace after lost frames, and the FEC on a clean link.
 	pub(crate) fn poll(&mut self, now: Instant) {
 		let pace = self.loss_pace.pace(self.rate.stream_kbps(), now);
 		self.video.set_loss_pace(pace);
+		// Without the reports, silence says nothing about the link.
+		if self.video.is_watched_with_reports()
+			&& let Some(plan) = self.rate.watched(now)
+		{
+			self.video.apply_plan(&plan);
+		}
 		let notice = self.link_notices.as_mut().and_then(|notices| {
 			let notice = self.rate.link_notice();
 			let body = notices.poll(notice, now)?;
@@ -227,12 +239,19 @@ impl StreamRequests {
 
 #[cfg(test)]
 mod tests {
+	use std::time::Duration;
+
 	use super::*;
 	use crate::session::stream::video::rate::StreamChange;
+	use crate::session::stream::video::rate_control::FecPolicy;
 
 	/// The requests of a client that launched at 40 Mb/s with 40% FEC, and what its encoder is told.
 	fn requests() -> (StreamRequests, mpsc::UnboundedReceiver<StreamChange>) {
-		let (video, changes) = VideoStreamHandle::for_tests_at(40_000, 40, 96_000);
+		requests_with(FecPolicy::Fixed(40))
+	}
+
+	fn requests_with(fec: FecPolicy) -> (StreamRequests, mpsc::UnboundedReceiver<StreamChange>) {
+		let (video, changes) = VideoStreamHandle::for_tests_at(40_000, fec, 96_000);
 		(StreamRequests::new(video, mpsc::channel(1).0, None), changes)
 	}
 
@@ -252,6 +271,61 @@ mod tests {
 		// At most the bitrate of the launch, which the encoder was made for.
 		assert!(requests.handle(SET_BITRATE_MESSAGE, &80_000_u32.to_le_bytes()));
 		assert_eq!(next_bitrate(&mut changes), Some(27_077_714));
+	}
+
+	/// The bitrate of the last plan for the encoder, in bits per second.
+	fn last_plan(changes: &mut mpsc::UnboundedReceiver<StreamChange>) -> Option<u32> {
+		std::iter::from_fn(|| changes.try_recv().ok())
+			.filter_map(|change| match change {
+				StreamChange::Plan { encoder_bps } => Some(encoder_bps),
+				_ => None,
+			})
+			.last()
+	}
+
+	/// Polls once a second for `seconds` after `start`.
+	fn watch(requests: &mut StreamRequests, start: Instant, seconds: u64) {
+		for second in 0..=seconds {
+			requests.poll(start + Duration::from_secs(second));
+		}
+	}
+
+	/// Moonlight's report of a block of 100 data and 10 parity packets, of which `received` data
+	/// packets arrived.
+	fn block_report(received: u16) -> Vec<u8> {
+		let mut body = 7u32.to_be_bytes().to_vec();
+		for value in [900, 850, 100 - received, 100, 10, received, 0] {
+			body.extend_from_slice(&value.to_be_bytes());
+		}
+		body.extend_from_slice(&[10, 0, 1]);
+		body
+	}
+
+	#[test]
+	fn a_clean_link_gives_the_parity_to_the_picture_until_a_frame_is_lost() {
+		let (mut requests, mut changes) = requests_with(FecPolicy::Reported(40));
+		requests.video.set_reports_blocks(true);
+		let start = Instant::now();
+		watch(&mut requests, start, 29);
+		assert_eq!(last_plan(&mut changes), None);
+		watch(&mut requests, start, 120);
+		assert_eq!(last_plan(&mut changes), Some(34_462_545));
+		assert_eq!(requests.rate.plan().fec_percent, 10);
+
+		assert!(requests.handle(FEC_STATUS_MESSAGE, &block_report(80)));
+		assert_eq!(last_plan(&mut changes), Some(27_077_714));
+		assert_eq!(requests.rate.plan().fec_percent, 40);
+	}
+
+	#[test]
+	fn silence_of_a_client_without_reports_or_away_keeps_the_parity() {
+		let (mut requests, mut changes) = requests_with(FecPolicy::Reported(40));
+		let start = Instant::now();
+		watch(&mut requests, start, 600);
+		requests.video.set_reports_blocks(true);
+		requests.video.set_away(true);
+		watch(&mut requests, start, 600);
+		assert_eq!(last_plan(&mut changes), None);
 	}
 
 	#[test]

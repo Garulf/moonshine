@@ -11,6 +11,8 @@ use crate::network_link::{self, NetworkLink};
 use crate::session::SessionContext;
 use crate::session::stream::audio::{AudioChannels, AudioConfig, AudioStreamContext, microphone_stream, pcm};
 use crate::session::stream::cipher::{self, Cipher, SessionCiphers};
+use crate::session::stream::video::block_report::FEC_STATUS_FEATURE;
+use crate::session::stream::video::rate_control::FecPolicy;
 use crate::session::stream::video::{
 	VideoChromaSampling, VideoDynamicRange, VideoFormat, VideoStreamConfig, VideoStreamContext, keep_awake, pacing,
 	video_bitrate_within,
@@ -41,6 +43,8 @@ pub(super) struct Announce {
 	pyrowave_records: bool,
 	capture_timing: bool,
 	fec_gf16: bool,
+	/// The client reports each FEC block that missed packets.
+	reports_blocks: bool,
 	/// The rates of the client's link and of its PyroWave stream, in Mb/s; 0 when it has none.
 	link_mbps: u32,
 	pyrowave_pace_mbps: u32,
@@ -117,6 +121,7 @@ impl Announce {
 			pyrowave_records: number("x-ss-video[0].pyrowaveFeatures") & 1 != 0,
 			capture_timing: number("x-ml-video.captureTiming") == 1,
 			fec_gf16: number("x-rl-video[0].fecGf16") == 1,
+			reports_blocks: number("x-ml-general.featureFlags") & FEC_STATUS_FEATURE != 0,
 			link_mbps: number("x-ss-video[0].pyrowaveLinkMbps"),
 			pyrowave_pace_mbps: number("x-ss-video[0].pyrowavePaceMbps"),
 			wifi_keep_awake: keep_awake::interval(optional(sdp, "x-rl-video[0].wifiKeepAwake").unwrap_or(0)),
@@ -183,15 +188,13 @@ impl Announce {
 		};
 		audio.redundancy = self.audio.redundancy && audio.repeats_fit(bitrate_kbps as u32);
 
-		let video = VideoStreamContext {
+		let mut video = VideoStreamContext {
 			width: self.width,
 			height: self.height,
 			fps,
 			fps_millihz: exact_frame_rate(fps, launch.map(|launch| launch.refresh_rate_millihz)),
 			packet_size,
-			// Moonlight sends the bitrate the user picked so the host can fit the stream's FEC and
-			// other traffic inside it.
-			bitrate: video_bitrate_within(bitrate, config.fec_percentage, audio_bitrate),
+			bitrate,
 			minimum_fec_packets: self.minimum_fec_packets,
 			qos: self.video_qos,
 			video_format: self.video_format,
@@ -219,18 +222,22 @@ impl Announce {
 			audio_bitrate: Some(audio_bitrate),
 			audio_repeat_bps: audio.redundancy.then(|| audio.data_wire_bps()),
 			fec_choice: extensions.map(|extensions| extensions.fec).unwrap_or_default(),
+			reports_blocks: self.reports_blocks,
 			acknowledged_references: extensions.is_some_and(|extensions| extensions.ltr_ack),
 			display_luminance: extensions
 				.and_then(|extensions| extensions.hdr_calibration.as_ref())
 				.map(|calibration| calibration.display_luminance()),
 			dvr: None,
 		};
+		// Moonlight sends the bitrate the user picked so the host can fit the stream's FEC and other
+		// traffic inside it.
+		video.bitrate = video_bitrate_within(bitrate, video.fec_policy(config).least_percent(), audio_bitrate);
 		let streams = Streams {
 			video,
 			audio,
 			ciphers: self.ciphers,
 		};
-		self.log(&streams);
+		self.log(&streams, config);
 		Ok(streams)
 	}
 
@@ -336,7 +343,7 @@ impl Announce {
 		AudioConfig::from_channels_with_surround_params(channels, mask, self.high_quality_audio, surround_params)
 	}
 
-	fn log(&self, streams: &Streams) {
+	fn log(&self, streams: &Streams, config: &VideoStreamConfig) {
 		let (video, audio, ciphers) = (&streams.video, &streams.audio, &streams.ciphers);
 		if video.fec_gf16 {
 			tracing::info!("Client asks for GF(2^16) video FEC.");
@@ -377,9 +384,14 @@ impl Announce {
 		);
 		tracing::info!(
 			"Encoding video at {} kb/s to keep the stream, with FEC, audio and packet overhead, within the client's {} kb/s.",
-			video.bitrate / 1_000,
+			video.launch_bitrate(config) / 1_000,
 			video.launch_bitrate_kbps
 		);
+		if let FecPolicy::Reported(most) = video.fec_policy(config) {
+			tracing::info!(
+				"The client reports the packets it misses: video FEC starts at {most}% and follows the reports."
+			);
+		}
 		if self.audio.redundancy && !audio.redundancy {
 			tracing::info!(
 				"The client takes repeated audio packets, but {} kb/s of repeats do not fit in its {} kb/s.",
@@ -483,9 +495,35 @@ mod tests {
 		assert_eq!(video.dynamic_range, VideoDynamicRange::Sdr);
 		assert_eq!(video.launch_bitrate_kbps, 20_000);
 		assert!(video.bitrate < 20_000_000, "FEC and audio fit in the client's bitrate");
+		assert_eq!(video.launch_bitrate(&VideoStreamConfig::default()), video.bitrate);
 		assert!(video.qos && !audio.qos);
 		assert_eq!(audio.packet_duration_ms, 5);
 		assert_eq!(audio.audio_config.channels, AudioChannels::Stereo);
+	}
+
+	#[test]
+	fn a_client_that_reports_missed_packets_has_room_for_a_better_picture() {
+		const REPORTS: (&str, &str) = ("x-ml-general.featureFlags", "3");
+		let config = VideoStreamConfig::default();
+		let fixed = streams(&[]).unwrap().video;
+		let video = streams(&[REPORTS]).unwrap().video;
+		assert_eq!(video.fec_policy(&config), FecPolicy::Reported(20));
+		// It starts like any other stream, with an encoder that can take what the parity leaves.
+		assert_eq!(video.launch_bitrate(&config), fixed.bitrate);
+		assert!(video.bitrate > fixed.bitrate);
+
+		for changes in [
+			vec![("x-ml-general.featureFlags", "2")],
+			vec![REPORTS, ("x-rl-video[0].fecGf16", "1")],
+		] {
+			let video = streams(&changes).unwrap().video;
+			assert_eq!(video.fec_policy(&config), FecPolicy::Fixed(20), "{changes:?}");
+		}
+		let off = VideoStreamConfig {
+			adaptive_fec: false,
+			..config
+		};
+		assert_eq!(video.fec_policy(&off), FecPolicy::Fixed(20));
 	}
 
 	#[test]

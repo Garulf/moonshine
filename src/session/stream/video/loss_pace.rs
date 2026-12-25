@@ -3,19 +3,13 @@
 //! A frame leaves in one burst, at the speed of the host's link. On a slow port or adapter in
 //! front of the client, the burst can overflow a small buffer, although the bitrate is well below
 //! what the link carries. The client cannot tell that its link is slow, but it tells which frames
-//! it lost: Moonlight sends the state of each frame's FEC block that missed packets (control
-//! message 0x5502). When it loses several frames in a short time, the packets of each frame are
-//! spread over most of the frame's time, until the link has been clean for a while.
-//!
-//! A report, big-endian: frame u32, highest sequence number u16, next sequence number u16,
-//! missing packets u16, data packets u16, parity packets u16, received data packets u16, received
-//! parity packets u16, FEC percentage u8, block u8, blocks u8.
+//! it lost ([`BlockReport`]). When it loses several frames in a short time, the packets of each
+//! frame are spread over most of the frame's time, until the link has been clean for a while.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-/// Control message type of a client's report of a FEC block that missed packets.
-pub const FEC_STATUS_MESSAGE: u16 = 0x5502;
+use super::block_report::BlockReport;
 
 /// This many lost frames...
 const FRAMES: usize = 3;
@@ -39,17 +33,13 @@ pub(crate) struct LossPace {
 }
 
 impl LossPace {
-	/// Take a report. `None` when it is not valid.
-	pub fn report(&mut self, body: &[u8], now: Instant) -> Option<()> {
-		let body: &[u8; 21] = body.try_into().ok()?;
-		let short = |at: usize| u32::from(u16::from_be_bytes([body[at], body[at + 1]]));
-		let frame = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
-		let (data, received) = (short(10), short(14) + short(16));
+	/// Take a report.
+	pub fn report(&mut self, report: &BlockReport, now: Instant) {
 		// The client also reports a block that it could repair.
-		if received >= data || self.last_frame == Some(frame) {
-			return Some(());
+		if !report.is_lost() || self.last_frame == Some(report.frame) {
+			return;
 		}
-		self.last_frame = Some(frame);
+		self.last_frame = Some(report.frame);
 		self.lost.push_back(now);
 		if self.lost.len() > FRAMES {
 			self.lost.pop_front();
@@ -58,7 +48,6 @@ impl LossPace {
 			self.active = true;
 			tracing::info!("The client loses frames: sending the video packets more slowly.");
 		}
-		Some(())
 	}
 
 	/// The pace now, in bits per second, for a stream of `kbps`. `None`: as fast as they go.
@@ -76,19 +65,20 @@ impl LossPace {
 mod tests {
 	use super::*;
 
-	/// A report as Moonlight sends it, of a block with 100 data and 20 parity packets.
-	fn report(frame: u32, received_data: u16, received_parity: u16) -> Vec<u8> {
-		let mut body = frame.to_be_bytes().to_vec();
-		for value in [900, 850, 30, 100, 20, received_data, received_parity] {
-			body.extend_from_slice(&u16::to_be_bytes(value));
+	/// A report of a block with 100 data and 20 parity packets.
+	fn report(frame: u32, received_data: u16, received_parity: u16) -> BlockReport {
+		BlockReport {
+			frame,
+			data: 100,
+			parity: 20,
+			received_data,
+			received_parity,
 		}
-		body.extend_from_slice(&[20, 0, 1]);
-		body
 	}
 
 	fn lose(pace: &mut LossPace, first: u32, now: Instant) {
 		for frame in first..first + 3 {
-			pace.report(&report(frame, 60, 10), now).unwrap();
+			pace.report(&report(frame, 60, 10), now);
 		}
 	}
 
@@ -97,19 +87,17 @@ mod tests {
 		let now = Instant::now();
 		let mut pace = LossPace::default();
 		// Repaired, and two blocks of one frame.
-		for body in [report(1, 90, 15), report(2, 90, 10), report(3, 60, 0), report(3, 50, 0)] {
-			pace.report(&body, now).unwrap();
+		for block in [report(1, 90, 15), report(2, 90, 10), report(3, 60, 0), report(3, 50, 0)] {
+			pace.report(&block, now);
 		}
-		pace.report(&report(4, 60, 0), now).unwrap();
+		pace.report(&report(4, 60, 0), now);
 		assert_eq!(pace.pace(40_000, now), None);
 		// The third one, too late and then in time.
-		pace.report(&report(5, 60, 0), now + Duration::from_secs(3)).unwrap();
+		pace.report(&report(5, 60, 0), now + Duration::from_secs(3));
 		assert_eq!(pace.pace(40_000, now + Duration::from_secs(3)), None);
-		pace.report(&report(6, 60, 0), now + Duration::from_secs(3)).unwrap();
-		pace.report(&report(7, 60, 0), now + Duration::from_secs(4)).unwrap();
+		pace.report(&report(6, 60, 0), now + Duration::from_secs(3));
+		pace.report(&report(7, 60, 0), now + Duration::from_secs(4));
 		assert_eq!(pace.pace(40_000, now + Duration::from_secs(4)), Some(60_000_000));
-
-		assert_eq!(pace.report(&report(8, 0, 0)[..20], now), None);
 	}
 
 	#[test]

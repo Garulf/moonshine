@@ -14,6 +14,7 @@ use crate::session::stream::ping_routes::{ClientAddress, PingRoutes, Port, Route
 use crate::session::stream::{StartSignal, StartWaiter};
 use frame_hub::FrameHub;
 
+pub(crate) mod block_report;
 pub(crate) mod client_fec;
 pub(crate) mod congestion;
 pub(crate) mod frame_hub;
@@ -32,6 +33,7 @@ pub(crate) mod pipeline_rates;
 mod pyrowave_records;
 pub(crate) mod rate;
 pub(crate) mod rate_control;
+mod reported_fec;
 mod shard_batch;
 
 pub use crate::session::compositor::frame::FrameColorSpace;
@@ -74,7 +76,16 @@ pub struct VideoStreamConfig {
 	pub port: u16,
 
 	/// What percentage of data packets should be parity packets.
+	///
+	/// With `adaptive_fec`, a stream to a client that tells which packets it missed starts with
+	/// this share, and it is the most that the stream gets.
 	pub fec_percentage: u8,
+
+	/// Whether the share of parity packets goes down to 10% while the client misses no packets
+	/// (Moonlight and other clients that report them), and back up when it does. The stream keeps
+	/// its bitrate: what the parity leaves goes to the picture.
+	#[serde(default = "default_adaptive_fec")]
+	pub adaptive_fec: bool,
 
 	/// Rate at which video packets are sent, in megabits per second.
 	///
@@ -137,6 +148,14 @@ pub struct VideoStreamConfig {
 	#[serde(default)]
 	pub rate_control: RateControlMode,
 
+	/// How hard the encoder searches for the best way to encode a frame.
+	///
+	/// `0` is the fastest. A higher level gives a better picture at the same bitrate, and each
+	/// frame takes longer to encode. The highest level depends on the GPU and the codec; a level
+	/// above it is lowered to it. PyroWave has no levels.
+	#[serde(default)]
+	pub quality_level: u32,
+
 	/// Whether the host lowers the bitrate when a client's reports show that the network cannot
 	/// carry it (Nightjar clients), and raises it again after. With `false`, the stream keeps the
 	/// client's bitrate; the share of FEC still follows the client's reports.
@@ -148,16 +167,12 @@ pub struct VideoStreamConfig {
 	#[serde(default)]
 	pub dynamic_hdr: bool,
 }
-	/// How hard the encoder searches for the best way to encode a frame.
-	///
-	/// `0` is the fastest. A higher level gives a better picture at the same bitrate, and each
-	/// frame takes longer to encode. The highest level depends on the GPU and the codec; a level
-	/// above it is lowered to it. PyroWave has no levels.
-	#[serde(default)]
-	pub quality_level: u32,
-
 
 fn default_adaptive_bitrate() -> bool {
+	true
+}
+
+fn default_adaptive_fec() -> bool {
 	true
 }
 
@@ -217,12 +232,14 @@ impl Default for VideoStreamConfig {
 		Self {
 			port: 47998,
 			fec_percentage: 20,
+			adaptive_fec: true,
 			send_rate_mbps: 0,
 			encrypt: false,
 			log_frame_spikes: false,
 			max_packet_size: 0,
 			send_buffer_size: 0,
 			rate_control: RateControlMode::default(),
+			quality_level: 0,
 			adaptive_bitrate: true,
 			dynamic_hdr: false,
 		}
@@ -239,7 +256,6 @@ const PACKET_VIDEO_PERCENT: u64 = 95;
 ///
 /// The parity is `fec_percentage` percent of the video, not of the whole stream. Sunshine takes
 /// that share off the whole, which leaves a stream with much FEC well below what the client asked
-			quality_level: 0,
 /// for: at 40%, 30 Mb/s became 17.4 Mb/s of video, 25 Mb/s on the wire.
 pub fn video_bitrate_within(configured: usize, fec_percentage: u8, audio_bitrate: usize) -> usize {
 	let configured = configured as u64;
@@ -423,7 +439,7 @@ pub struct StreamInfo {
 	pub height: u32,
 	/// Frames per second.
 	pub fps: u32,
-	/// Target bitrate in bits per second.
+	/// Target bitrate in bits per second, at launch.
 	pub bitrate: usize,
 	#[serde(rename = "codec")]
 	pub video_format: VideoFormat,
@@ -432,13 +448,14 @@ pub struct StreamInfo {
 	pub chroma_sampling_type: VideoChromaSampling,
 }
 
-impl From<&VideoStreamContext> for StreamInfo {
-	fn from(context: &VideoStreamContext) -> Self {
+impl StreamInfo {
+	/// `bitrate`: the encoder's, in bits per second.
+	pub(crate) fn new(context: &VideoStreamContext, bitrate: usize) -> Self {
 		Self {
 			width: context.width,
 			height: context.height,
 			fps: context.fps,
-			bitrate: context.bitrate,
+			bitrate,
 			video_format: context.video_format,
 			dynamic_range: context.dynamic_range,
 			chroma_sampling_type: context.chroma_sampling_type,
@@ -530,7 +547,8 @@ pub struct VideoStreamContext {
 	/// Size of each encoded packet in bytes.
 	pub packet_size: usize,
 
-	/// Target bitrate for the video stream in bits per second.
+	/// The highest bitrate of the encoder, in bits per second: with the least FEC the stream can
+	/// have.
 	pub bitrate: usize,
 
 	/// Minimum number of FEC packets to include for each frame.
@@ -605,6 +623,9 @@ pub struct VideoStreamContext {
 	/// The share of video FEC the client asked for at launch.
 	pub fec_choice: client_fec::FecChoice,
 
+	/// Whether the client reports each FEC block that missed packets.
+	pub reports_blocks: bool,
+
 	/// Whether the client acknowledges LTR frames (`rlLtrAck=1`), so the encoder keeps the newest
 	/// one it acknowledged to recover from.
 	pub acknowledged_references: bool,
@@ -618,14 +639,44 @@ pub struct VideoStreamContext {
 }
 
 impl VideoStreamContext {
+	/// How the share of video FEC is chosen.
+	pub(crate) fn fec_policy(&self, config: &VideoStreamConfig) -> rate_control::FecPolicy {
+		use client_fec::FecChoice;
+		use rate_control::FecPolicy;
+		let host = config.fec_percentage;
+		// PyroWave keeps its own share, and its frames their size.
+		let follows = self.video_format != VideoFormat::PyroWave;
+		match self.fec_choice {
+			FecChoice::Fixed(percent) => FecPolicy::Fixed(percent),
+			FecChoice::Auto if follows => FecPolicy::Auto(host),
+			// The blocks of GF(2^16) FEC are too large for the reports.
+			FecChoice::Host if follows && config.adaptive_fec && self.reports_blocks && !self.fec_gf16 => {
+				FecPolicy::Reported(host)
+			},
+			FecChoice::Host | FecChoice::Auto => FecPolicy::Fixed(host),
+		}
+	}
+
 	/// How the client's bitrate maps to the encoder's, with `fec_percent` FEC at launch.
 	pub(crate) fn budget(&self, fec_percent: u8) -> rate_control::Budget {
 		rate_control::Budget {
 			launch_kbps: self.launch_bitrate_kbps,
-			launch_encoder_bps: self.bitrate,
+			peak_encoder_bps: self.bitrate,
 			audio_bps: self.audio_bitrate,
 			launch_fec_percent: fec_percent,
 		}
+	}
+
+	/// The encoder's bitrate at launch, in bits per second.
+	pub(crate) fn launch_bitrate(&self, config: &VideoStreamConfig) -> usize {
+		let fec = self.fec_policy(config);
+		let percent = fec.launch_percent();
+		if percent == fec.least_percent() {
+			return self.bitrate;
+		}
+		self.budget(percent)
+			.encoder_bps(self.launch_bitrate_kbps, percent)
+			.round() as usize
 	}
 }
 
@@ -748,6 +799,16 @@ impl VideoStreamHandle {
 
 	pub fn take_joined_bitrate(&self) -> Option<u32> {
 		self.live.take_joined_kbps()
+	}
+
+	/// Whether the client that joined the running stream reports each FEC block that missed packets.
+	pub fn set_reports_blocks(&self, reports: bool) {
+		self.live.set_reports_blocks(reports);
+	}
+
+	/// Whether the client takes video now, and would report each FEC block that missed packets.
+	pub fn is_watched_with_reports(&self) -> bool {
+		self.live.reports_blocks() && !self.live.away()
 	}
 
 	/// What the rate controller starts from.
@@ -1028,13 +1089,13 @@ impl VideoPort {
 		let (rate_tx, rate_rx) = mpsc::unbounded_channel();
 		let send_log = Arc::new(congestion::SendLog::new());
 		let (keep_awake, keep_awake_rx) = watch::channel(context.wifi_keep_awake);
-		let fec_percent = match context.fec_choice {
-			client_fec::FecChoice::Fixed(percent) => percent,
-			client_fec::FecChoice::Host | client_fec::FecChoice::Auto => config.fec_percentage,
-		};
-		let live = Arc::new(LiveVideo::new(fec_percent, context.bitrate));
+		let fec = context.fec_policy(&config);
+		let fec_percent = fec.launch_percent();
+		let bitrate = context.launch_bitrate(&config);
+		let live = Arc::new(LiveVideo::new(fec_percent, bitrate));
+		live.set_reports_blocks(context.reports_blocks);
 		let send_rate_mbps = config.send_rate_mbps;
-		if let Some(rate) = pacing::send_rate(send_rate_mbps, context.bitrate, fec_percent) {
+		if let Some(rate) = pacing::send_rate(send_rate_mbps, bitrate, fec_percent) {
 			if rate > u64::from(send_rate_mbps) * 1_000_000 {
 				tracing::warn!(
 					"send_rate_mbps {send_rate_mbps} is too low for this stream, sending at up to {} kb/s instead.",
@@ -1043,16 +1104,9 @@ impl VideoPort {
 			}
 			tracing::info!("Sending video packets at {} kb/s.", rate / 1_000);
 		}
-		// PyroWave keeps its own share.
-		let fec_auto =
-			context.fec_choice == client_fec::FecChoice::Auto && context.video_format != VideoFormat::PyroWave;
 		let rate_config = rate_control::RateConfig {
 			budget: context.budget(fec_percent),
-			fec: if fec_auto {
-				rate_control::FecPolicy::Auto(fec_percent)
-			} else {
-				rate_control::FecPolicy::Fixed(fec_percent)
-			},
+			fec,
 			adaptive: config.adaptive_bitrate,
 			audio_repeat_bps: context.audio_repeat_bps,
 		};
@@ -1338,17 +1392,17 @@ fn spawn_handle_video_packets(
 impl VideoStreamHandle {
 	/// A handle to a stream that nothing sends or encodes.
 	pub(crate) fn for_tests() -> Self {
-		Self::for_tests_at(0, 0, 0).0
+		Self::for_tests_at(0, rate_control::FecPolicy::Fixed(0), 0).0
 	}
 
 	/// The same for a client that launched with these settings, and what its encoder is told.
 	pub(crate) fn for_tests_at(
 		launch_kbps: u32,
-		fec_percent: u8,
+		fec: rate_control::FecPolicy,
 		audio_bitrate: usize,
 	) -> (Self, mpsc::UnboundedReceiver<rate::StreamChange>) {
 		let context = VideoStreamContext {
-			bitrate: video_bitrate_within(launch_kbps as usize * 1000, fec_percent, audio_bitrate),
+			bitrate: video_bitrate_within(launch_kbps as usize * 1000, fec.least_percent(), audio_bitrate),
 			launch_bitrate_kbps: launch_kbps,
 			audio_bitrate: Some(audio_bitrate),
 			..Default::default()
@@ -1365,8 +1419,8 @@ impl VideoStreamHandle {
 			live: Arc::default(),
 			keep_awake: watch::channel(None).0,
 			rate_config: rate_control::RateConfig {
-				budget: context.budget(fec_percent),
-				fec: rate_control::FecPolicy::Fixed(fec_percent),
+				budget: context.budget(fec.launch_percent()),
+				fec,
 				adaptive: false,
 				audio_repeat_bps: None,
 			},
@@ -1571,6 +1625,23 @@ mod tests {
 		assert!(video_bitrate_within(largest, 0, 0) < largest);
 	}
 
+	#[test]
+	fn a_stream_fills_the_clients_bitrate_whatever_its_fec() {
+		const PAYLOAD: f64 = 1376.0;
+		const HEADERS: f64 = 60.0;
+		for (configured, audio) in [(10_000_000, 96_000), (30_000_000, 96_000), (150_000_000, 512_000)] {
+			for fec in [0, 5, 20, 40, 90] {
+				let video = video_bitrate_within(configured, fec, audio) as f64;
+				let wire = video * (1.0 + f64::from(fec) / 100.0) * (PAYLOAD + HEADERS) / PAYLOAD;
+				let share = (wire + audio as f64) / configured as f64;
+				assert!(
+					(0.99..=1.01).contains(&share),
+					"{fec}% FEC takes {share} of {configured}"
+				);
+			}
+		}
+	}
+
 	fn config(max_packet_size: usize) -> VideoStreamConfig {
 		VideoStreamConfig {
 			max_packet_size,
@@ -1595,20 +1666,3 @@ mod tests {
 		assert_eq!(config(1200).clamp_packet_size(1392), 1200);
 	}
 }
-	#[test]
-	fn a_stream_fills_the_clients_bitrate_whatever_its_fec() {
-		const PAYLOAD: f64 = 1376.0;
-		const HEADERS: f64 = 60.0;
-		for (configured, audio) in [(10_000_000, 96_000), (30_000_000, 96_000), (150_000_000, 512_000)] {
-			for fec in [0, 5, 20, 40, 90] {
-				let video = video_bitrate_within(configured, fec, audio) as f64;
-				let wire = video * (1.0 + f64::from(fec) / 100.0) * (PAYLOAD + HEADERS) / PAYLOAD;
-				let share = (wire + audio as f64) / configured as f64;
-				assert!(
-					(0.99..=1.01).contains(&share),
-					"{fec}% FEC takes {share} of {configured}"
-				);
-			}
-		}
-	}
-

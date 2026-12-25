@@ -215,6 +215,15 @@ const SETTINGS: &[SettingSpec] = &[
 		100,
 		Some("%"),
 	),
+	setting(
+		"adaptive_fec",
+		&["stream", "video", "adaptive_fec"],
+		VIDEO,
+		"Less error correction on a clean link",
+		"For clients that report lost packets, as Moonlight does: use as little as 10% while none are lost, and more again when some are. The picture gets the bits, at the same bitrate.",
+		Kind::Bool,
+		Effect::NextStream,
+	),
 	bounded(
 		setting(
 			"quality_level",

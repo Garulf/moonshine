@@ -20,6 +20,8 @@ pub(crate) struct LiveVideo {
 	/// The bitrate that a client asked for when it joined the running stream, in kb/s, until it
 	/// starts. 0: none.
 	joined_kbps: AtomicU32,
+	/// Whether the client reports each FEC block that missed packets.
+	reports_blocks: AtomicBool,
 	/// Whether the client is away: its encoder skips the captures until it is back, and then
 	/// starts again with a key frame.
 	away: AtomicBool,
@@ -67,6 +69,14 @@ impl LiveVideo {
 
 	pub fn set_loss_pace(&self, pace: Option<u64>) {
 		self.loss_pace.store(pace.unwrap_or(0), Ordering::Relaxed);
+	}
+
+	pub fn reports_blocks(&self) -> bool {
+		self.reports_blocks.load(Ordering::Relaxed)
+	}
+
+	pub fn set_reports_blocks(&self, reports: bool) {
+		self.reports_blocks.store(reports, Ordering::Relaxed);
 	}
 
 	pub fn away(&self) -> bool {

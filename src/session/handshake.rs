@@ -301,6 +301,7 @@ impl ActiveSession {
 				tracing::info!("Resuming active session: accepting RTSP ANNOUNCE from reconnecting client.");
 				self.resume.set_ciphers(ciphers);
 				self.video_handle.set_joined_bitrate(video.launch_bitrate_kbps);
+				self.video_handle.set_reports_blocks(video.reports_blocks);
 				Ok(())
 			},
 			Err(ResumeAnnounceError::NoStagedResume) => {

@@ -103,6 +103,11 @@ impl AutoFec {
 		}
 	}
 
+	/// The least share for a stream that starts at `launch`.
+	pub fn least(launch: u8) -> u8 {
+		MIN_AUTO_PERCENT.min(launch)
+	}
+
 	/// Takes a report: the new share, when it changes.
 	pub fn update(&mut self, report: &FecReport, now: Instant) -> Option<u8> {
 		let loss = report.loss()?;

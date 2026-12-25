@@ -868,7 +868,7 @@ impl VideoPipelineInner {
 		// Stats readers learn the stream's parameters before its first frame, and that it ended
 		// once its last frame is sent, however the loop exits. The session doesn't finish stopping
 		// until this thread is done, so the next stream starts after this one has stopped.
-		stats_tx.started(StreamInfo::from(&self.context));
+		stats_tx.started(StreamInfo::new(&self.context, self.live.encoder_bps()));
 		let _stopped = StreamStoppedOnDrop(stats_tx.clone());
 
 		// Start the capture and encoding loop.

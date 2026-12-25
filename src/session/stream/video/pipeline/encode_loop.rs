@@ -129,8 +129,8 @@ pub(super) struct EncodeLoop<'a> {
 	encoded: EncodedFrames,
 
 	encoder: StreamEncoder,
-	/// The encoder's bitrate when the rate controller or the client changed it from the launch's.
-	encoder_bps: Option<u32>,
+	/// The bitrate the stream runs at, in bits per second.
+	encoder_bps: u32,
 	/// The shape the encoder was made for, and the one the client asked for. The encoder is made
 	/// again with the first frame of the size asked for.
 	shape: Shape,
@@ -191,7 +191,7 @@ impl<'a> EncodeLoop<'a> {
 				None
 			},
 		});
-		Self {
+		let mut encode_loop = Self {
 			pipeline,
 			ctx,
 			live: &pipeline.live,
@@ -199,7 +199,7 @@ impl<'a> EncodeLoop<'a> {
 			requests,
 			encoded,
 			encoder,
-			encoder_bps: None,
+			encoder_bps: pipeline.live.encoder_bps() as u32,
 			shape,
 			wanted: shape,
 			numbers: FrameNumbers::default(),
@@ -220,7 +220,9 @@ impl<'a> EncodeLoop<'a> {
 			light_meter,
 			last_frame_at: now,
 			last_drop_warning: None,
-		}
+		};
+		encode_loop.restore_bitrate();
+		encode_loop
 	}
 
 	/// Encode until the session stops. An `Err` is a failure the stream cannot go on from.
@@ -390,7 +392,7 @@ impl<'a> EncodeLoop<'a> {
 		while let Ok(change) = self.requests.changes.try_recv() {
 			match change {
 				StreamChange::Plan { encoder_bps } => {
-					if self.encoder_bps != Some(encoder_bps) && self.set_bitrate(encoder_bps) {
+					if self.encoder_bps != encoder_bps && self.set_bitrate(encoder_bps) {
 						tracing::debug!("Encoding at {} kb/s.", encoder_bps / 1000);
 					}
 				},
@@ -432,7 +434,7 @@ impl<'a> EncodeLoop<'a> {
 	fn set_bitrate(&mut self, encoder_bps: u32) -> bool {
 		match self.encoder.set_bitrate(encoder_bps) {
 			Ok(()) => {
-				self.encoder_bps = Some(encoder_bps);
+				self.encoder_bps = encoder_bps;
 				self.live.set_encoder_bps(encoder_bps);
 				true
 			},
@@ -440,6 +442,13 @@ impl<'a> EncodeLoop<'a> {
 				tracing::warn!("The encoder did not take a bitrate of {} kb/s: {e}", encoder_bps / 1000);
 				false
 			},
+		}
+	}
+
+	/// Set the bitrate the stream runs at on a new encoder, which is made for the highest one.
+	fn restore_bitrate(&mut self) {
+		if self.encoder_bps as usize != self.ctx.bitrate {
+			self.set_bitrate(self.encoder_bps);
 		}
 	}
 
@@ -738,10 +747,7 @@ impl<'a> EncodeLoop<'a> {
 		self.encoder = self
 			.pipeline
 			.new_encoder(self.context.clone(), next, Some((width, height)))?;
-		// Made at the launch's bitrate, the peak; then at the one the stream runs at.
-		if let Some(bitrate) = self.encoder_bps.filter(|bitrate| *bitrate as usize != self.ctx.bitrate) {
-			self.set_bitrate(bitrate);
-		}
+		self.restore_bitrate();
 		tracing::info!(
 			"Encoding {}x{} at {} mHz from now on (was {}x{} at {} mHz).",
 			next.width,

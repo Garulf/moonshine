@@ -301,7 +301,7 @@ pub(super) fn budget(ceiling_kbps: u32) -> Budget {
 	let audio_bps = 128_000;
 	Budget {
 		launch_kbps: ceiling_kbps,
-		launch_encoder_bps: video_bitrate_within(ceiling_kbps as usize * 1000, 10, audio_bps),
+		peak_encoder_bps: video_bitrate_within(ceiling_kbps as usize * 1000, 10, audio_bps),
 		audio_bps: Some(audio_bps),
 		launch_fec_percent: 10,
 	}
@@ -496,7 +496,7 @@ fn audio_repeats_go_off_at_the_floor() {
 fn a_query_gives_the_bitrate_in_the_clients_unit() {
 	let budget = Budget {
 		launch_kbps: 20_000,
-		launch_encoder_bps: 15_000_000,
+		peak_encoder_bps: 15_000_000,
 		audio_bps: Some(128_000),
 		launch_fec_percent: 20,
 	};
@@ -550,12 +550,12 @@ fn the_wire_rate_stays_when_fec_changes() {
 	let budget = budget(50_000);
 	let wire = budget.wire_bps(50_000);
 	// At the launch share the encoder gets the launch's bitrate.
-	assert!((budget.encoder_bps(50_000, 10) - budget.launch_encoder_bps as f64).abs() < 1.0);
+	assert!((budget.encoder_bps(50_000, 10) - budget.peak_encoder_bps as f64).abs() < 1.0);
 	// More parity: less data, the same wire rate.
 	let encoder = budget.encoder_bps(50_000, 50);
 	assert!((encoder * 1.5 / PAYLOAD_SHARE - wire).abs() < 1.0);
 	// Less parity: never more than the launch's bitrate.
-	assert_eq!(budget.encoder_bps(50_000, 0), budget.launch_encoder_bps as f64);
+	assert_eq!(budget.encoder_bps(50_000, 0), budget.peak_encoder_bps as f64);
 	// A lower client bitrate: a lower wire rate.
 	assert!(budget.wire_bps(25_000) < wire * 0.51);
 }

@@ -16,10 +16,12 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use self::estimator::{Estimator, Observation, Usage};
+use super::block_report::BlockReport;
 use super::client_fec::{AutoFec, FecReport};
 use super::congestion::{ArrivalReport, SendLog};
 use super::link_notice::LinkNotice;
 use super::rate::{self, Outcome};
+use super::reported_fec::ReportedFec;
 use super::video_bitrate_within;
 
 /// The least video wire rate the controller lowers to, in bit/s.
@@ -85,8 +87,9 @@ const PLAN_STEP: f64 = 0.02;
 pub(crate) struct Budget {
 	/// The bitrate the client launched with, in kb/s: the most a request may set.
 	pub launch_kbps: u32,
-	/// The encoder's bitrate at launch, in bit/s: the most the encoder gets.
-	pub launch_encoder_bps: usize,
+	/// The most the encoder gets, in bit/s: the launch's bitrate with the least FEC the stream can
+	/// have.
+	pub peak_encoder_bps: usize,
 	/// The audio inside the client's bitrate (a Moonlight launch), in bit/s. `None` when the
 	/// client's bitrate is the encoder's own.
 	pub audio_bps: Option<usize>,
@@ -99,7 +102,7 @@ impl Budget {
 	pub fn wire_bps(&self, kbps: u32) -> f64 {
 		let bitrate = kbps as usize * 1000;
 		let encoder = match self.audio_bps {
-			Some(audio) => video_bitrate_within(bitrate, self.launch_fec_percent, audio).min(self.launch_encoder_bps),
+			Some(audio) => video_bitrate_within(bitrate, self.launch_fec_percent, audio).min(self.peak_encoder_bps),
 			None => bitrate,
 		};
 		encoder as f64 * (1.0 + f64::from(self.launch_fec_percent) / 100.0) / PAYLOAD_SHARE
@@ -107,8 +110,7 @@ impl Budget {
 
 	/// The encoder's bitrate for a client bitrate of `kbps`, with `fec_percent` FEC.
 	pub fn encoder_bps(&self, kbps: u32, fec_percent: u8) -> f64 {
-		(self.wire_bps(kbps) * PAYLOAD_SHARE / (1.0 + f64::from(fec_percent) / 100.0))
-			.min(self.launch_encoder_bps as f64)
+		(self.wire_bps(kbps) * PAYLOAD_SHARE / (1.0 + f64::from(fec_percent) / 100.0)).min(self.peak_encoder_bps as f64)
 	}
 }
 
@@ -119,6 +121,27 @@ pub(crate) enum FecPolicy {
 	Fixed(u8),
 	/// From the client's FEC reports, starting at this share.
 	Auto(u8),
+	/// From the client's reports of the blocks that missed packets, starting at this share, which
+	/// is also the most.
+	Reported(u8),
+}
+
+impl FecPolicy {
+	/// The share at launch, in percent of the data.
+	pub fn launch_percent(self) -> u8 {
+		match self {
+			Self::Fixed(percent) | Self::Auto(percent) | Self::Reported(percent) => percent,
+		}
+	}
+
+	/// The least share the stream can have, in percent of the data.
+	pub fn least_percent(self) -> u8 {
+		match self {
+			Self::Fixed(percent) => percent,
+			Self::Auto(percent) => AutoFec::least(percent),
+			Self::Reported(percent) => ReportedFec::least(percent),
+		}
+	}
 }
 
 /// What the controller starts from.
@@ -174,6 +197,7 @@ pub(crate) struct RateController {
 	client_steers: bool,
 	fec_percent: u8,
 	auto_fec: Option<AutoFec>,
+	reported_fec: Option<ReportedFec>,
 	estimator: Estimator,
 	/// The video wire rate the path takes, in bit/s; `None` before the first report.
 	estimate_bps: Option<f64>,
@@ -195,9 +219,11 @@ pub(crate) struct RateController {
 
 impl RateController {
 	pub fn new(config: RateConfig, now: Instant) -> Self {
-		let (fec_percent, auto_fec) = match config.fec {
-			FecPolicy::Fixed(percent) => (percent, None),
-			FecPolicy::Auto(percent) => (percent, Some(AutoFec::new(percent, now))),
+		let fec_percent = config.fec.launch_percent();
+		let (auto_fec, reported_fec) = match config.fec {
+			FecPolicy::Fixed(_) => (None, None),
+			FecPolicy::Auto(percent) => (Some(AutoFec::new(percent, now)), None),
+			FecPolicy::Reported(most) => (None, Some(ReportedFec::new(most, now))),
 		};
 		let mut controller = Self {
 			budget: config.budget,
@@ -207,6 +233,7 @@ impl RateController {
 			client_steers: false,
 			fec_percent,
 			auto_fec,
+			reported_fec,
 			estimator: Estimator::new(),
 			estimate_bps: None,
 			proven_bps: 0.0,
@@ -460,6 +487,32 @@ impl RateController {
 			);
 			self.fec_percent = percent;
 		}
+		self.replan(now)
+	}
+
+	/// A report of a FEC block that missed packets (0x5502). The new plan, when it changes.
+	pub fn block_report(&mut self, report: &BlockReport, now: Instant) -> Option<RatePlan> {
+		let percent = self.reported_fec.as_mut()?.report(report, now)?;
+		tracing::info!(
+			"The client {} a block that missed {} of {} packets: video FEC goes from {}% to {percent}%.",
+			if report.is_lost() { "lost" } else { "repaired" },
+			(report.data + report.parity).saturating_sub(report.received_data + report.received_parity),
+			report.data + report.parity,
+			self.fec_percent
+		);
+		self.fec_percent = percent;
+		self.replan(now)
+	}
+
+	/// The time goes on while a client watches that reports the blocks that missed packets: with
+	/// none, the share of FEC goes down. The new plan, when it changes.
+	pub fn watched(&mut self, now: Instant) -> Option<RatePlan> {
+		let percent = self.reported_fec.as_mut()?.poll(now)?;
+		tracing::info!(
+			"The client needs less parity: video FEC goes from {}% to {percent}%.",
+			self.fec_percent
+		);
+		self.fec_percent = percent;
 		self.replan(now)
 	}
 
