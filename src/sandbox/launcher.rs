@@ -48,8 +48,16 @@ const INIT_PATH: &str = "/run/.moonshine-init";
 /// to stop, before it sends SIGKILL to the init.
 const STOP_MARGIN: Duration = Duration::from_secs(3);
 
+/// How long to wait for the sandbox to go after SIGKILL.
+const KILL_WAIT: Duration = Duration::from_secs(2);
+
 /// How long to wait for bwrap and the device helper to be ready.
 const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The longest that stopping an application takes, with this stop timeout.
+pub(crate) fn longest_stop(stop_timeout: Duration) -> Duration {
+	stop_timeout.saturating_add(STOP_MARGIN + KILL_WAIT)
+}
 
 /// The value of `/run/host/container-manager` in the sandbox. SDL then watches `/dev/input` with
 /// inotify instead of udev, so it sees the pads that the device helper adds later.
@@ -451,7 +459,7 @@ impl Drop for SandboxedApplication {
 			if !stopped {
 				tracing::warn!("The sandbox did not stop in time; killing it.");
 				let _ = rustix::process::pidfd_send_signal(&self.init, rustix::process::Signal::KILL);
-				wait_for_exit(&self.init, Duration::from_secs(2));
+				wait_for_exit(&self.init, KILL_WAIT);
 			}
 		}
 		// Closing the device helper's socket (in the device task) makes the device helper exit.

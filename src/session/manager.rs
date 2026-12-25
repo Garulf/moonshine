@@ -25,6 +25,7 @@ use crate::session::stream::control::input::pointer::OWNER;
 use crate::session::stream::control::{ControlStreamConfig, GuestJoin};
 use crate::session::stream::video::{StatsSender, StreamEvent, StreamInfo, VideoStreamConfig, VideoStreamContext};
 
+/// The time for the compositor and the streams to stop, after the application did.
 const SESSION_SHUTDOWN_TIMEOUT_SECS: u64 = 10;
 
 /// Where a session is in its lifecycle.
@@ -174,6 +175,14 @@ pub enum SessionShutdownReason {
 	GuestRemoved,
 }
 
+/// The shutdown of a session that is forgotten already.
+#[derive(Clone)]
+struct LastStop {
+	stop: ShutdownManager<SessionShutdownReason>,
+	/// The longest that it may take, with the application's.
+	timeout: Duration,
+}
+
 struct SessionManagerInner {
 	/// The settings of the next session.
 	settings: SessionSettings,
@@ -191,7 +200,7 @@ struct SessionManagerInner {
 	session: Option<CurrentSession>,
 
 	/// The shutdown of the last session, which can take seconds after it is forgotten.
-	last_stop: Option<ShutdownManager<SessionShutdownReason>>,
+	last_stop: Option<LastStop>,
 
 	/// How many sessions there were.
 	sessions: u64,
@@ -257,7 +266,12 @@ impl SessionManagerInner {
 		if let Some(watchdog) = session.watchdog.take() {
 			watchdog.abort();
 		}
-		self.last_stop = Some(session.stop.clone());
+		self.last_stop = Some(LastStop {
+			stop: session.stop.clone(),
+			timeout: session
+				.application_stop
+				.saturating_add(Duration::from_secs(SESSION_SHUTDOWN_TIMEOUT_SECS)),
+		});
 		if let Some(dvr) = &self.dvr {
 			dvr.untap();
 		}
@@ -507,11 +521,10 @@ impl SessionManager {
 
 	/// Wait until the last session has let go of its ports, but not longer than a stop may take.
 	async fn last_session_stopped(&self) {
-		let Some(last_stop) = self.inner.lock().await.last_stop.clone() else {
+		let Some(LastStop { stop, timeout }) = self.inner.lock().await.last_stop.clone() else {
 			return;
 		};
-		let timeout = Duration::from_secs(SESSION_SHUTDOWN_TIMEOUT_SECS);
-		if tokio::time::timeout(timeout, last_stop.wait_shutdown_complete())
+		if tokio::time::timeout(timeout, stop.wait_shutdown_complete())
 			.await
 			.is_err()
 		{
@@ -583,6 +596,7 @@ impl SessionManager {
 			moved: None,
 			input_permissions,
 			started: SystemTime::now(),
+			application_stop: guard.settings.sandbox.longest_stop(),
 		});
 		tracing::info!("Session initialized successfully, waiting to be launched.");
 		Ok(())
@@ -1468,7 +1482,33 @@ mod tests {
 			moved: None,
 			input_permissions: Arc::default(),
 			started: SystemTime::now(),
+			application_stop: Duration::ZERO,
 		}
+	}
+
+	#[tokio::test]
+	async fn the_next_session_waits_for_a_long_application_stop() {
+		let manager = manager();
+		let sandbox = SandboxConfig {
+			stop_timeout_secs: 30,
+			..Default::default()
+		};
+		let mut inner = manager.inner.lock().await;
+		inner.session = Some(CurrentSession {
+			application_stop: sandbox.longest_stop(),
+			..launching()
+		});
+		let session = inner.take_session().unwrap();
+		let last_stop = inner.last_stop.clone().unwrap();
+		drop(inner);
+		assert!(last_stop.timeout > sandbox.stop_timeout() + Duration::from_secs(SESSION_SHUTDOWN_TIMEOUT_SECS));
+
+		let next = manager.last_session_stopped();
+		tokio::pin!(next);
+		let waited = tokio::time::timeout(Duration::from_millis(50), &mut next).await;
+		assert!(waited.is_err(), "the session has not stopped yet");
+		session.end(SessionShutdownReason::UserStopped);
+		tokio::time::timeout(Duration::from_secs(5), next).await.unwrap();
 	}
 
 	#[tokio::test]

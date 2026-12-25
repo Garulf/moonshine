@@ -99,6 +99,11 @@ impl SandboxConfig {
 	pub(crate) fn stop_timeout(&self) -> std::time::Duration {
 		std::time::Duration::from_secs(self.stop_timeout_secs)
 	}
+
+	/// The longest that stopping an application takes, with SIGKILL at the end.
+	pub(crate) fn longest_stop(&self) -> std::time::Duration {
+		launcher::longest_stop(self.stop_timeout())
+	}
 }
 
 /// Run a sandbox helper process if this process was started as one, and exit.

@@ -52,6 +52,8 @@ pub(super) struct CurrentSession {
 	/// handler shares it, so a resume by another device applies its own.
 	pub input_permissions: Arc<AtomicU32>,
 	pub started: SystemTime,
+	/// The longest that stopping the session's application takes.
+	pub application_stop: Duration,
 }
 
 impl CurrentSession {
