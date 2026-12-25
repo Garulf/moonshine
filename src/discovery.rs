@@ -1,8 +1,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 
-use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
-use network_interface::NetworkInterfaceConfig;
+use mdns_sd::{IfKind, IfPredicate, ServiceDaemon, ServiceInfo};
 
 const SERVICE_TYPE: &str = "_nvstream._tcp.local.";
 
@@ -68,8 +67,8 @@ fn register(address: &str, port: u16, name: &str) -> Result<(ServiceDaemon, Stri
 	};
 
 	match mode {
-		Advertise::All => service.set_interfaces(auto_service_interfaces(true)),
-		Advertise::Ipv4Only => service.set_interfaces(auto_service_interfaces(false)),
+		Advertise::All => service.set_interfaces(vec![advertised_interfaces(true)]),
+		Advertise::Ipv4Only => service.set_interfaces(vec![advertised_interfaces(false)]),
 		Advertise::Fixed(_) => {},
 	}
 
@@ -80,49 +79,16 @@ fn register(address: &str, port: u16, name: &str) -> Result<(ServiceDaemon, Stri
 	Ok((daemon, fullname))
 }
 
-fn auto_service_interfaces(include_ipv6: bool) -> Vec<IfKind> {
-	let mut ipv4_indexes = Vec::new();
-	let mut ipv6_indexes = Vec::new();
+/// Every address that may be advertised. The daemon asks again for each address that appears later,
+/// such as one from a DHCP server that answers after Moonshine started.
+fn advertised_interfaces(include_ipv6: bool) -> IfKind {
+	IfKind::Predicate(IfPredicate::new(move |interface| {
+		is_advertised(interface.ip(), include_ipv6)
+	}))
+}
 
-	match network_interface::NetworkInterface::show() {
-		Ok(interfaces) => {
-			for interface in interfaces {
-				if interface.internal {
-					continue;
-				}
-
-				for addr in interface.addr {
-					match addr.ip() {
-						IpAddr::V4(ip) if !ip.is_loopback() && !ipv4_indexes.contains(&interface.index) => {
-							ipv4_indexes.push(interface.index);
-						},
-						IpAddr::V6(ip)
-							if include_ipv6 && !ip.is_loopback() && !ipv6_indexes.contains(&interface.index) =>
-						{
-							ipv6_indexes.push(interface.index);
-						},
-						_ => {},
-					}
-				}
-			}
-		},
-		Err(e) => tracing::warn!("Failed to retrieve network interfaces for mDNS advertisement: {e}"),
-	}
-
-	if ipv4_indexes.is_empty() && ipv6_indexes.is_empty() {
-		let fallback = if include_ipv6 { IfKind::All } else { IfKind::IPv4 };
-		tracing::warn!(
-			"No non-loopback interface found for mDNS advertisement; falling back to {:?} interfaces.",
-			fallback
-		);
-		return vec![fallback];
-	}
-
-	ipv4_indexes
-		.into_iter()
-		.map(IfKind::IndexV4)
-		.chain(ipv6_indexes.into_iter().map(IfKind::IndexV6))
-		.collect()
+fn is_advertised(ip: IpAddr, include_ipv6: bool) -> bool {
+	!ip.is_loopback() && (ip.is_ipv4() || include_ipv6)
 }
 
 impl Drop for MdnsDiscovery {
@@ -184,5 +150,20 @@ mod tests {
 			advertise_mode("fd12:3456::1"),
 			Advertise::Fixed("fd12:3456::1".parse().unwrap())
 		);
+	}
+
+	#[test]
+	fn loopback_and_unwanted_ipv6_addresses_are_not_advertised() {
+		for (ip, with_ipv6, ipv4_only) in [
+			("192.168.1.20", true, true),
+			("fd12:3456::1", true, false),
+			("fe80::1", true, false),
+			("127.0.0.1", false, false),
+			("::1", false, false),
+		] {
+			let ip: IpAddr = ip.parse().unwrap();
+			assert_eq!(is_advertised(ip, true), with_ipv6, "{ip}");
+			assert_eq!(is_advertised(ip, false), ipv4_only, "{ip}");
+		}
 	}
 }
