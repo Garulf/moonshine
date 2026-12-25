@@ -24,7 +24,7 @@ use moonshine_ui::stream::{
 use moonshine_ui::{Backend, LogBuffer, Network, Options, UiServer};
 use serde_json::Value;
 use tokio::sync::broadcast;
-use toml_edit::{ArrayOfTables, DocumentMut, Item, Table};
+use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, TableLike};
 
 use crate::ShutdownReason;
 use crate::app_scanner::{ApplicationManager, ApplicationScannerConfig};
@@ -1031,25 +1031,45 @@ impl UiBackend {
 	}
 
 	/// Change the configuration file, then load it again and apply what can be applied now.
+	///
+	/// `entry` is the entry that the edit changes. When it is not the one that the page shows, because
+	/// of a change in a text editor, nothing is saved.
 	async fn edit_config(
 		&self,
+		entry: Option<Entry>,
 		edit: impl FnOnce(&mut DocumentMut, &Config) -> Result<(), String>,
 	) -> Result<Config, String> {
 		let _guard = self.edit_lock.lock().await;
-		let current = self.current();
 
-		let text = std::fs::read_to_string(&self.config_path).unwrap_or_default();
-		let mut document: DocumentMut = text
-			.parse()
-			.map_err(|e| format!("config.toml has a syntax error. Fix it in a text editor first: {e}"))?;
-		edit(&mut document, &current)?;
-
-		let text = document.to_string();
-		toml::from_str::<Config>(&text).map_err(|e| format!("The change makes config.toml invalid: {e}"))?;
+		let text = match std::fs::read_to_string(&self.config_path) {
+			Ok(text) => text,
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+			Err(e) => return Err(format!("Failed to read config.toml: {e}")),
+		};
+		let text = match edit_config_text(&text, &self.current(), entry, edit) {
+			Ok(text) => text,
+			Err(EditError::Refused(message)) => return Err(message),
+			Err(EditError::EntryChanged) => {
+				let config = self
+					.load_config()
+					.await
+					.map_err(|()| "Failed to load config.toml again. Check the logs.".to_string())?;
+				self.reload_applications(&config).await;
+				return Err(
+					"config.toml changed in the meantime, so nothing was saved. Close this window and look at the list again."
+						.to_string(),
+				);
+			},
+		};
 		write_atomically(&self.config_path, &text).map_err(|e| format!("Failed to save config.toml: {e}"))?;
+		self.load_config()
+			.await
+			.map_err(|()| "Saved config.toml, but failed to load it again. Check the logs.".to_string())
+	}
 
-		let config = Config::load_or_create(&self.config_path)
-			.map_err(|()| "Saved config.toml, but failed to load it again. Check the logs.".to_string())?;
+	/// Load the configuration file and apply what can be applied now.
+	async fn load_config(&self) -> Result<Config, ()> {
+		let config = Config::load_or_create(&self.config_path)?;
 		*self.current.lock().unwrap_or_else(PoisonError::into_inner) = config.clone();
 
 		self.webserver.set_pairing_enabled(config.webserver.enable_pairing);
@@ -1089,7 +1109,7 @@ impl UiBackend {
 		}
 
 		let config = self
-			.edit_config(|document, _| {
+			.edit_config(None, |document, _| {
 				for (spec, value) in edits {
 					set_setting(document, spec, value);
 				}
@@ -1208,27 +1228,80 @@ fn validate_setting(spec: &SettingSpec, value: Value) -> Result<Value, String> {
 	}
 }
 
-/// The table at `path`, created when it does not exist yet.
-fn table_at<'a>(document: &'a mut DocumentMut, path: &[&str]) -> &'a mut Table {
-	let new_table = || {
-		// An implicit table writes no header of its own when it only holds other tables.
-		let mut table = Table::new();
-		table.set_implicit(true);
-		Item::Table(table)
+/// An entry of a list in config.toml, by its index.
+#[derive(Clone, Copy)]
+enum Entry {
+	Application(usize),
+	Scanner(usize),
+}
+
+impl Entry {
+	fn value(self, config: &Config) -> Option<Value> {
+		match self {
+			Self::Application(index) => serde_json::to_value(config.applications.get(index)?).ok(),
+			Self::Scanner(index) => serde_json::to_value(config.application_scanners.get(index)?).ok(),
+		}
+	}
+}
+
+#[derive(Debug, PartialEq)]
+enum EditError {
+	/// The file has another entry in this place than the loaded configuration.
+	EntryChanged,
+	Refused(String),
+}
+
+/// Change the text of config.toml. `edit` gets the configuration in `text`, which can be newer than
+/// the `loaded` one.
+fn edit_config_text(
+	text: &str,
+	loaded: &Config,
+	entry: Option<Entry>,
+	edit: impl FnOnce(&mut DocumentMut, &Config) -> Result<(), String>,
+) -> Result<String, EditError> {
+	let broken = |e: &dyn std::fmt::Display| {
+		EditError::Refused(format!("config.toml has an error. Fix it in a text editor first: {e}"))
 	};
-	let mut table = document.as_table_mut();
+	let mut document: DocumentMut = text.parse().map_err(|e| broken(&e))?;
+	let current: Config = toml::from_str(text).map_err(|e| broken(&e))?;
+	if entry.is_some_and(|entry| entry.value(&current) != entry.value(loaded)) {
+		return Err(EditError::EntryChanged);
+	}
+	edit(&mut document, &current).map_err(EditError::Refused)?;
+
+	let text = document.to_string();
+	toml::from_str::<Config>(&text)
+		.map_err(|e| EditError::Refused(format!("The change makes config.toml invalid: {e}")))?;
+	Ok(text)
+}
+
+/// The table at `path`, created when it does not exist yet.
+fn table_at<'a>(document: &'a mut DocumentMut, path: &[&str]) -> &'a mut dyn TableLike {
+	let mut table: &mut dyn TableLike = document.as_table_mut();
+	let mut inline = false;
 	for key in path {
+		let new_table = || {
+			// An inline table can hold only inline tables.
+			if inline {
+				return Item::Value(toml_edit::InlineTable::new().into());
+			}
+			// An implicit table writes no header of its own when it only holds other tables.
+			let mut table = Table::new();
+			table.set_implicit(true);
+			Item::Table(table)
+		};
 		let item = table.entry(key).or_insert_with(new_table);
-		if !item.is_table() {
+		if !item.is_table_like() {
 			*item = new_table();
 		}
-		table = item.as_table_mut().expect("item was just made a table");
+		inline = item.is_inline_table();
+		table = item.as_table_like_mut().expect("item was just made a table");
 	}
 	table
 }
 
 /// Set `key` in `table`, keeping the comments and spacing around an existing value.
-fn set_value(table: &mut Table, key: &str, value: impl Into<toml_edit::Value>) {
+fn set_value(table: &mut dyn TableLike, key: &str, value: impl Into<toml_edit::Value>) {
 	let mut value = value.into();
 	if let Some(existing) = table.get_mut(key).and_then(Item::as_value_mut) {
 		*value.decor_mut() = existing.decor().clone();
@@ -1282,6 +1355,27 @@ fn to_table(value: &impl serde::Serialize) -> Result<Table, String> {
 		}
 	}
 	Ok(table)
+}
+
+/// Change what differs between `old` and `new` in `table`, and leave the rest as the user wrote it.
+fn update_table(table: &mut dyn TableLike, old: &dyn TableLike, new: &dyn TableLike) {
+	for (key, _) in old.iter().filter(|(key, _)| !new.contains_key(key)) {
+		table.remove(key);
+	}
+	for (key, item) in new.iter() {
+		let before = old.get(key);
+		if before.is_some_and(|before| before.to_string() == item.to_string()) {
+			continue;
+		}
+		if let Some(old) = before.and_then(Item::as_table_like)
+			&& let Some(new) = item.as_table_like()
+			&& let Some(table) = table.get_mut(key).and_then(Item::as_table_like_mut)
+		{
+			update_table(table, old, new);
+		} else if let Some(value) = item.as_value() {
+			set_value(table, key, value.clone());
+		}
+	}
 }
 
 /// The array of tables under `key`. When the file does not have it, it is created from the
@@ -1746,7 +1840,7 @@ impl Backend for UiBackend {
 				Ok("The one-time PIN no longer works.".to_string())
 			},
 			Action::SetPairing { enabled } => {
-				self.edit_config(|document, _| {
+				self.edit_config(None, |document, _| {
 					set_value(table_at(document, &["webserver"]), "enable_pairing", enabled);
 					Ok(())
 				})
@@ -1810,11 +1904,11 @@ impl Backend for UiBackend {
 			},
 			Action::SaveApplication { index, form } => {
 				let config = self
-					.edit_config(|document, current| {
+					.edit_config(index.map(Entry::Application), |document, current| {
 						let base = index
 							.and_then(|index| current.applications.get(index).cloned())
 							.unwrap_or_default();
-						let application = apply_application_form(&form, base)?;
+						let application = apply_application_form(&form, base.clone())?;
 						if current
 							.applications
 							.iter()
@@ -1830,7 +1924,7 @@ impl Backend for UiBackend {
 								let entry = array
 									.get_mut(index)
 									.ok_or_else(|| "This application no longer exists.".to_string())?;
-								*entry = table;
+								update_table(entry, &to_table(&base)?, &table);
 							},
 							None => array.push(table),
 						}
@@ -1845,7 +1939,7 @@ impl Backend for UiBackend {
 			},
 			Action::RemoveApplication { index } => {
 				let config = self
-					.edit_config(|document, current| {
+					.edit_config(Some(Entry::Application(index)), |document, current| {
 						let array = array_of_tables(document, "application", &current.applications)?;
 						if index >= array.len() {
 							return Err("This application no longer exists.".to_string());
@@ -1859,7 +1953,7 @@ impl Backend for UiBackend {
 			},
 			Action::SaveScanner { index, form } => {
 				let config = self
-					.edit_config(|document, current| {
+					.edit_config(index.map(Entry::Scanner), |document, current| {
 						let base = match index {
 							Some(index) => current
 								.application_scanners
@@ -1869,14 +1963,15 @@ impl Backend for UiBackend {
 							None => default_scanner(&form.kind)
 								.ok_or_else(|| format!("Unknown scanner '{}'.", form.kind))?,
 						};
-						let scanner = apply_scanner_form(&form, base)?;
+						let scanner = apply_scanner_form(&form, base.clone())?;
 						let table = to_table(&scanner)?;
 						let array = array_of_tables(document, "application_scanner", &current.application_scanners)?;
 						match index {
 							Some(index) => {
-								*array
+								let entry = array
 									.get_mut(index)
-									.ok_or_else(|| "This scanner no longer exists.".to_string())? = table;
+									.ok_or_else(|| "This scanner no longer exists.".to_string())?;
+								update_table(entry, &to_table(&base)?, &table);
 							},
 							None => array.push(table),
 						}
@@ -1888,7 +1983,7 @@ impl Backend for UiBackend {
 			},
 			Action::RemoveScanner { index } => {
 				let config = self
-					.edit_config(|document, current| {
+					.edit_config(Some(Entry::Scanner(index)), |document, current| {
 						let array = array_of_tables(document, "application_scanner", &current.application_scanners)?;
 						if index >= array.len() {
 							return Err("This scanner no longer exists.".to_string());
@@ -1902,7 +1997,7 @@ impl Backend for UiBackend {
 			},
 			Action::SetHidden { title, hidden } => {
 				let config = self
-					.edit_config(|document, current| {
+					.edit_config(None, |document, current| {
 						let mut titles = current.hidden_applications.clone();
 						titles.retain(|other| *other != title);
 						if hidden {
@@ -2328,6 +2423,102 @@ mod tests {
 		assert_eq!(config.applications[1].env["MANGOHUD"], "1");
 		assert_eq!(config.stream.control.gamepad.home_button.hold_ms, 500);
 		assert!(!text.contains("[stream.control.gamepad]\n"), "{text}");
+	}
+
+	const HAND_WRITTEN: &str = r#"webserver = { port = 48989, port_https = 47984, certificate = "cert.pem", private_key = "key.pem" }
+
+# The big screen
+[[application]]
+title = "Steam" # shown first
+command = ["steam"]
+launch_timeout_secs = 5 # slow disk
+
+# Racing
+[[application]]
+title = "Racer"
+command = ["racer"]
+[application.env]
+# For the overlay
+MANGOHUD = "1"
+"#;
+
+	fn rename(index: usize, title: &str) -> impl FnOnce(&mut DocumentMut, &Config) -> Result<(), String> {
+		move |document, current| {
+			let old = &current.applications[index];
+			let new = ApplicationConfig {
+				title: title.to_string(),
+				env: BTreeMap::from([("MANGOHUD".to_string(), "0".to_string())]),
+				..old.clone()
+			};
+			let array = array_of_tables(document, "application", &current.applications)?;
+			update_table(array.get_mut(index).unwrap(), &to_table(old)?, &to_table(&new)?);
+			Ok(())
+		}
+	}
+
+	#[test]
+	fn an_edited_entry_keeps_its_comments() {
+		let loaded: Config = toml::from_str(HAND_WRITTEN).unwrap();
+		let edit = |index| {
+			edit_config_text(
+				HAND_WRITTEN,
+				&loaded,
+				Some(Entry::Application(index)),
+				rename(index, "New"),
+			)
+		};
+
+		assert_eq!(
+			edit(0).unwrap(),
+			HAND_WRITTEN
+				.replace("\"Steam\"", "\"New\"")
+				.replace("# slow disk\n", "# slow disk\nenv = { MANGOHUD = \"0\" }\n")
+		);
+		assert_eq!(
+			edit(1).unwrap(),
+			HAND_WRITTEN.replace("\"Racer\"", "\"New\"").replace("\"1\"", "\"0\"")
+		);
+	}
+
+	#[test]
+	fn an_edit_does_not_hit_another_entry_after_a_change_by_hand() {
+		let loaded: Config = toml::from_str(HAND_WRITTEN).unwrap();
+		let text = HAND_WRITTEN.replacen(
+			"# The big screen",
+			"[[application]]\ntitle = \"First\"\ncommand = [\"first\"]\n\n# The big screen",
+			1,
+		);
+		let entry = |index| edit_config_text(&text, &loaded, Some(Entry::Application(index)), rename(index, "New"));
+		assert_eq!(entry(0), Err(EditError::EntryChanged));
+		assert_eq!(entry(1), Err(EditError::EntryChanged));
+
+		// An edit without an entry goes on, with the configuration in the file.
+		edit_config_text(&text, &loaded, None, |_, current| {
+			assert_eq!(current.applications.len(), 3);
+			Ok(())
+		})
+		.unwrap();
+	}
+
+	#[test]
+	fn settings_go_into_inline_tables() {
+		let mut document: DocumentMut = "webserver = { port = 48989, port_https = 47984, certificate = \"cert.pem\", private_key = \"key.pem\" }\nstream = { timeout = 5 }\n"
+			.parse()
+			.unwrap();
+		for (key, value) in [
+			("enable_pairing", Value::from(false)),
+			("fec_percentage", Value::from(30)),
+		] {
+			let spec = SETTINGS.iter().find(|spec| spec.key == key).unwrap();
+			set_setting(&mut document, spec, value);
+		}
+
+		let text = document.to_string();
+		let config: Config = toml::from_str(&text).unwrap();
+		assert_eq!(config.webserver.port, 48989, "{text}");
+		assert!(!config.webserver.enable_pairing, "{text}");
+		assert_eq!(config.stream.timeout, 5, "{text}");
+		assert_eq!(config.stream.video.fec_percentage, 30, "{text}");
 	}
 
 	#[test]

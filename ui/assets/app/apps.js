@@ -1,5 +1,5 @@
 // The Applications page: own applications, scanners, profiles, and the sheets that edit them.
-import { $, $$, esc, rel, fmtBytes, colorOf, initials } from "./util.js";
+import { $, $$, esc, rel, same, fmtBytes, colorOf, initials } from "./util.js";
 import { snap, confirming } from "./state.js";
 import { act } from "./api.js";
 
@@ -116,6 +116,11 @@ const common = () => ({ pre_command: $("#f-pre").value, post_command: $("#f-post
 const profileField = (f, help) => `<div class="field"><label for="f-profile">Profile</label><input type="text" id="f-profile" class="mono" value="${esc(f.profile || "")}" placeholder="None" list="f-profiles"><datalist id="f-profiles">${(snap.profiles || []).map(p => `<option value="${esc(p.name)}">`).join("")}</datalist><span class="help">${help}</span></div>`;
 const profileValue = () => ($("#f-profile") ? $("#f-profile").value : "");
 
+// The list can change while a sheet is open (another page, a text editor): its index is then another
+// entry's.
+const CHANGED = "This entry changed in the meantime. Close this window and open it again.";
+const stillThere = (list, entry) => !entry || same(list.find(x => x.index === entry.index)?.form, entry.form);
+
 function openAppSheet(a) {
   const f = a ? a.form : { title: "", command: "", boxart: "", working_directory: "", steam_integration: false, host_gamepads: false, pre_command: "", post_command: "", env: "", profile: "" };
   sheet(`<form class="sheet" id="app-form" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
@@ -136,12 +141,13 @@ function openAppSheet(a) {
   </form>`, close => {
     $("#f-title").focus();
     $("#f-cancel").onclick = close;
-    if (a) $("#f-del").onclick = async () => { if ((await act("remove_application", { index: a.index })).ok) close(); };
+    if (a) $("#f-del").onclick = async () => { if (!stillThere(snap.applications, a)) $("#f-err").textContent = CHANGED; else if ((await act("remove_application", { index: a.index })).ok) close(); };
     $("#app-form").onsubmit = async e => {
       e.preventDefault();
       const form = { title: $("#f-title").value, command: $("#f-cmd").value, boxart: $("#f-art").value, working_directory: $("#f-wd").value, steam_integration: $("#f-steam").checked, host_gamepads: $("#f-hostpads").checked, profile: profileValue(), ...common() };
       if (!form.title.trim()) { $("#f-err").textContent = "Type a name for the application."; return; }
       if (!form.command.trim()) { $("#f-err").textContent = "Type the command that starts the application."; return; }
+      if (!stillThere(snap.applications, a)) { $("#f-err").textContent = CHANGED; return; }
       const r = await act("save_application", { index: a ? a.index : null, form });
       if (r.ok) close(); else $("#f-err").textContent = r.error || "";
     };
@@ -174,11 +180,12 @@ function openScannerSheet(s) {
     </form>`, close => {
       $("#f-cancel").onclick = close;
       $$('input[name="sc-type"]').forEach(r => r.onchange = () => { kind = r.value; draw(); });
-      if (s) $("#f-del").onclick = async () => { if ((await act("remove_scanner", { index: s.index })).ok) close(); };
+      if (s) $("#f-del").onclick = async () => { if (!stillThere(snap.scanners, s)) $("#f-err").textContent = CHANGED; else if ((await act("remove_scanner", { index: s.index })).ok) close(); };
       $("#sc-form").onsubmit = async e => {
         e.preventDefault();
         const form = { kind, path: $("#f-path").value, include_terminal: !!($("#f-term") && $("#f-term").checked), include_hidden: !!($("#f-hidden") && $("#f-hidden").checked), profile: profileValue(), ...common() };
         if (!form.path.trim()) { $("#f-err").textContent = `Type the ${K.path_label.toLowerCase()}.`; return; }
+        if (!stillThere(snap.scanners, s)) { $("#f-err").textContent = CHANGED; return; }
         $("#f-err").textContent = "";
         const btn = $("#sc-form .btn.primary"); btn.disabled = true; btn.textContent = "Scanning…";
         const r = await act("save_scanner", { index: s ? s.index : null, form });
