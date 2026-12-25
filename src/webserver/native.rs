@@ -1379,6 +1379,8 @@ impl Webserver {
 					"A change names the revision it starts from in If-Match.",
 				)
 			})?;
+		let hub = self.hub.clone();
+		let (id, caller) = (id.to_string(), fingerprint.to_string());
 		let result = if request.method() == Method::PUT {
 			let body = Limited::new(request.into_body(), super::hub::MAX_PROFILE_BYTES)
 				.collect()
@@ -1393,19 +1395,23 @@ impl Webserver {
 				.to_bytes();
 			let write = serde_json::from_slice(&body)
 				.map_err(|error| Refusal::new(StatusCode::BAD_REQUEST, "invalid_request", error.to_string()))?;
-			self.hub.put(id, base, write, fingerprint, now_ms()).map(|profile| {
-				let etag = format!("\"{}\"", profile.revision);
-				let mut response = json_response(StatusCode::OK, &profile);
-				insert_header(&mut response, hyper::header::ETAG, &etag);
-				response
-			})
+			save_hub(move || hub.put(&id, base, write, &caller, now_ms()))
+				.await
+				.map(|profile| {
+					let etag = format!("\"{}\"", profile.revision);
+					let mut response = json_response(StatusCode::OK, &profile);
+					insert_header(&mut response, hyper::header::ETAG, &etag);
+					response
+				})
 		} else {
-			self.hub.delete(id, base, fingerprint).map(|(deleted, revision)| {
-				json_response(
-					StatusCode::OK,
-					&json!({ "deleted": deleted, "snapshot_revision": revision }),
-				)
-			})
+			save_hub(move || hub.delete(&id, base, &caller))
+				.await
+				.map(|(deleted, revision)| {
+					json_response(
+						StatusCode::OK,
+						&json!({ "deleted": deleted, "snapshot_revision": revision }),
+					)
+				})
 		};
 		result.or_else(|refused| match refused {
 			Refused::Conflict(current) => {
@@ -1428,6 +1434,11 @@ impl Webserver {
 				"This profile belongs to another device.",
 			)),
 			Refused::Invalid(message) => Err(Refusal::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_value", message)),
+			Refused::NotSaved => Err(Refusal::new(
+				StatusCode::INTERNAL_SERVER_ERROR,
+				"internal",
+				"The PC could not save the profile.",
+			)),
 		})
 	}
 
@@ -2100,6 +2111,16 @@ fn not_modified(etag: &str) -> Response<Full<Bytes>> {
 	*response.status_mut() = StatusCode::NOT_MODIFIED;
 	insert_header(&mut response, hyper::header::ETAG, etag);
 	response
+}
+
+/// Run a change of the synced profiles, which waits for the disk.
+async fn save_hub<T: Send + 'static>(
+	change: impl FnOnce() -> Result<T, super::hub::Refused> + Send + 'static,
+) -> Result<T, super::hub::Refused> {
+	tokio::task::spawn_blocking(change).await.unwrap_or_else(|e| {
+		tracing::error!("Failed to change the synced profiles: {e}");
+		Err(super::hub::Refused::NotSaved)
+	})
 }
 
 fn now_ms() -> u64 {

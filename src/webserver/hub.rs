@@ -16,6 +16,8 @@ use std::time::UNIX_EPOCH;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::atomic_file::{with_suffix, write_atomically};
+
 /// The snapshot's schema.
 pub const SCHEMA_VERSION: u32 = 1;
 /// The largest profile a device may send.
@@ -75,9 +77,11 @@ pub enum Refused {
 	NotOwner,
 	/// The write is not valid: why.
 	Invalid(&'static str),
+	/// The change could not be saved, so it was not made.
+	NotSaved,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 struct Store {
 	/// Counts the changes of the profiles.
 	revision: u64,
@@ -88,6 +92,8 @@ struct Store {
 pub struct Hub {
 	/// Where the profiles are kept; `None` keeps them in memory only.
 	path: Option<PathBuf>,
+	/// Whether `path` could not be read: a save would replace profiles that may still be good.
+	unreadable: bool,
 	store: Mutex<Store>,
 	covers: Mutex<HashMap<PathBuf, (CoverKey, Cover)>>,
 }
@@ -119,22 +125,11 @@ impl Hub {
 
 	/// The profiles in the file at `path`.
 	pub fn at(path: Option<PathBuf>) -> Self {
-		let store = path
-			.as_deref()
-			.and_then(|path| match std::fs::read(path) {
-				Ok(data) => serde_json::from_slice(&data)
-					.map_err(|e| tracing::warn!("Failed to read the synced profiles in {}: {e}", path.display()))
-					.ok(),
-				Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-				Err(e) => {
-					tracing::warn!("Failed to read the synced profiles in {}: {e}", path.display());
-					None
-				},
-			})
-			.unwrap_or_default();
+		let store = path.as_deref().map_or_else(|| Ok(Store::default()), read_store);
 		Self {
 			path,
-			store: Mutex::new(store),
+			unreadable: store.is_err(),
+			store: Mutex::new(store.unwrap_or_default()),
 			covers: Mutex::default(),
 		}
 	}
@@ -193,9 +188,11 @@ impl Hub {
 			updated_unix_ms: now_ms,
 			updated_by_device: caller.to_string(),
 		};
-		store.profiles.insert(id.to_string(), profile.clone());
-		store.revision += 1;
-		self.save(&store);
+		let mut changed = store.clone();
+		changed.profiles.insert(id.to_string(), profile.clone());
+		changed.revision += 1;
+		self.save(&changed)?;
+		*store = changed;
 		Ok(profile)
 	}
 
@@ -211,29 +208,37 @@ impl Hub {
 		if base != current.revision {
 			return Err(Refused::Conflict(current.revision));
 		}
-		store.profiles.remove(id);
-		store.revision += 1;
-		self.save(&store);
+		let mut changed = store.clone();
+		changed.profiles.remove(id);
+		changed.revision += 1;
+		self.save(&changed)?;
+		*store = changed;
 		Ok((true, store.revision))
 	}
 
-	fn save(&self, store: &Store) {
+	fn save(&self, store: &Store) -> Result<(), Refused> {
 		let Some(path) = &self.path else {
-			return;
+			return Ok(());
 		};
-		let result = serde_json::to_vec_pretty(store)
+		if self.unreadable {
+			tracing::warn!(
+				"The synced profiles in {} could not be read, so changes are not saved until Moonshine restarts.",
+				path.display()
+			);
+			return Err(Refused::NotSaved);
+		}
+		serde_json::to_string_pretty(store)
 			.map_err(std::io::Error::other)
-			.and_then(|data| {
+			.and_then(|text| {
 				if let Some(dir) = path.parent() {
 					std::fs::create_dir_all(dir)?;
 				}
-				let part = path.with_extension("json.part");
-				std::fs::write(&part, data)?;
-				std::fs::rename(&part, path)
-			});
-		if let Err(e) = result {
-			tracing::warn!("Failed to save the synced profiles in {}: {e}", path.display());
-		}
+				write_atomically(path, &text)
+			})
+			.map_err(|e| {
+				tracing::warn!("Failed to save the synced profiles in {}: {e}", path.display());
+				Refused::NotSaved
+			})
 	}
 
 	/// The digest of the cover at `path`, read again only when the file changed.
@@ -256,6 +261,29 @@ impl Hub {
 			.insert(path.to_path_buf(), (key, cover.clone()));
 		Some(cover)
 	}
+}
+
+/// The profiles in the file at `path`; none when it does not exist or is damaged. A damaged file is
+/// set aside.
+fn read_store(path: &Path) -> Result<Store, ()> {
+	let data = match std::fs::read(path) {
+		Ok(data) => data,
+		Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Store::default()),
+		Err(e) => {
+			tracing::error!("Failed to read the synced profiles in {}: {e}", path.display());
+			return Err(());
+		},
+	};
+	serde_json::from_slice(&data).or_else(|e| {
+		let damaged = with_suffix(path, ".damaged");
+		std::fs::rename(path, &damaged)
+			.map_err(|e| tracing::error!("Failed to set aside the synced profiles in {}: {e}", path.display()))?;
+		tracing::error!(
+			"The file with the synced profiles is damaged. It was moved to {}: {e}",
+			damaged.display()
+		);
+		Ok(Store::default())
+	})
 }
 
 /// The digest and facts of a cover's bytes; `None` for a file that is not an image.
@@ -386,6 +414,61 @@ mod tests {
 		let (profiles, revision) = Hub::at(Some(path)).profiles("bb", false);
 		assert_eq!((profiles.len(), revision), (1, 1));
 		assert_eq!(profiles[0].name, "Couch");
+	}
+
+	#[test]
+	fn a_damaged_file_is_set_aside() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("hub.json");
+		std::fs::write(&path, "{ \"revision\": 3, \"prof").unwrap();
+
+		let hub = Hub::at(Some(path.clone()));
+		hub.put("couch", 0, write(Scope::Shared, "Couch"), "aa", 1).unwrap();
+
+		assert_eq!(
+			std::fs::read_to_string(dir.path().join("hub.json.damaged")).unwrap(),
+			"{ \"revision\": 3, \"prof"
+		);
+		assert_eq!(Hub::at(Some(path)).profiles("aa", false).0.len(), 1);
+	}
+
+	#[test]
+	fn a_file_that_cannot_be_read_is_not_replaced() {
+		let dir = tempfile::tempdir().unwrap();
+		let target = dir.path().join("loop.json");
+		let path = dir.path().join("hub.json");
+		std::os::unix::fs::symlink(&target, &path).unwrap();
+		std::os::unix::fs::symlink(&path, &target).unwrap();
+
+		let hub = Hub::at(Some(path.clone()));
+
+		assert_eq!(
+			hub.put("couch", 0, write(Scope::Shared, "Couch"), "aa", 1),
+			Err(Refused::NotSaved)
+		);
+		assert!(path.is_symlink());
+	}
+
+	#[test]
+	fn a_change_that_cannot_be_saved_is_not_made() {
+		let dir = tempfile::tempdir().unwrap();
+		let folder = dir.path().join("moonshine");
+		let hub = Hub::at(Some(folder.join("hub.json")));
+		hub.put("couch", 0, write(Scope::Shared, "Couch"), "aa", 1).unwrap();
+		std::fs::remove_dir_all(&folder).unwrap();
+		std::fs::write(&folder, "in the way").unwrap();
+
+		assert_eq!(
+			hub.put("couch", 1, write(Scope::Shared, "Couch 2"), "aa", 2),
+			Err(Refused::NotSaved)
+		);
+		assert_eq!(hub.delete("couch", 1, "aa"), Err(Refused::NotSaved));
+
+		let (profiles, revision) = hub.profiles("aa", false);
+		assert_eq!((profiles[0].name.as_str(), revision), ("Couch", 1));
+		std::fs::remove_file(&folder).unwrap();
+		let saved = hub.put("couch", 1, write(Scope::Shared, "Couch 2"), "aa", 3).unwrap();
+		assert_eq!(saved.revision, 2);
 	}
 
 	#[test]
