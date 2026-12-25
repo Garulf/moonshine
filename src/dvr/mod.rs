@@ -293,6 +293,18 @@ impl Tap {
 	}
 }
 
+/// A clip being saved: no other one starts until this is dropped.
+struct Saving(Arc<Tap>);
+
+impl Drop for Saving {
+	fn drop(&mut self) {
+		self.0.buffer.lock().unwrap().saving = false;
+		if let Some(dvr) = self.0.dvr() {
+			dvr.changed();
+		}
+	}
+}
+
 /// Drop what is older than `ring`, keeping the buffer's start on a keyframe.
 fn trim(buffer: &mut Buffer, now: Instant, ring: Duration) {
 	// The newest keyframe that is at least `ring` old: everything before it goes.
@@ -525,18 +537,18 @@ impl Dvr {
 			buffer.saving = true;
 			(video, audio)
 		};
+		let saving = Saving(tap.clone());
 		self.changed();
 		let audio_layout = tap.audio.lock().unwrap().clone();
 		let facts = tap.facts.clone();
-		let result = tokio::task::spawn_blocking(move || {
+		// The file is written to its end also when nobody waits for the clip any more.
+		tokio::task::spawn_blocking(move || {
+			let _saving = saving;
 			let id = format!("clip-{}", unix_ms());
 			write_clip(&folder, &id, "replay", &facts, audio_layout, &video, &audio)
 		})
 		.await
-		.unwrap_or(Err(Reason::IoError));
-		tap.buffer.lock().unwrap().saving = false;
-		self.changed();
-		result
+		.unwrap_or(Err(Reason::IoError))
 	}
 
 	/// Start a recording of the stream, from its newest keyframe.
@@ -1099,6 +1111,27 @@ mod tests {
 		assert_eq!(dvr.clips().len(), 1);
 		dvr.untap();
 		assert_eq!(dvr.status().reason, Reason::NotStreaming);
+	}
+
+	#[tokio::test]
+	async fn a_clip_nobody_waits_for_does_not_block_the_next_one() {
+		let folder = tempfile::tempdir().unwrap();
+		let dvr = dvr(folder.path());
+		let tap = dvr.tap(Some(facts())).unwrap();
+		tap.video(Instant::now(), true, KEY);
+		{
+			let mut save = std::pin::pin!(dvr.save_clip(None));
+			let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+			assert!(save.as_mut().poll(&mut context).is_pending());
+		}
+		tokio::time::timeout(Duration::from_secs(10), async {
+			while dvr.status().state == State::Saving {
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+		})
+		.await
+		.expect("the clip is still being saved");
+		assert_eq!(dvr.clips().len(), 1);
 	}
 
 	#[test]
