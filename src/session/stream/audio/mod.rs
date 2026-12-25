@@ -813,17 +813,19 @@ impl NightSwitches {
 }
 
 impl AudioPort {
-	/// Take a guest's microphone until `stop`: returns its number among the microphones, or
-	/// `None` when the session takes none.
+	/// Take a guest's microphone until `stop`, and play it while it is `allowed`: returns its number
+	/// among the microphones, or `None` when the session takes none.
 	pub fn add_guest_microphone(
 		&self,
 		context: &AudioStreamContext,
 		keys_rx: SessionKeysReceiver,
 		name: &str,
+		allowed: bool,
 		stop: &ShutdownManager<SessionShutdownReason>,
 	) -> Option<u64> {
 		let senders = self.microphones.clone()?;
 		let id = senders.add(keys_rx, context.microphone_single_framing, format!("guest {name}"));
+		senders.allow(id, allowed);
 		let stop = stop.clone();
 		let removed = senders.clone();
 		tokio::spawn(async move {
@@ -831,6 +833,13 @@ impl AudioPort {
 			removed.remove(id);
 		});
 		Some(id)
+	}
+
+	/// Let the client of microphone `id` use it, or no longer.
+	pub fn allow_microphone(&self, id: u64, allowed: bool) {
+		if let Some(senders) = &self.microphones {
+			senders.allow(id, allowed);
+		}
 	}
 
 	/// The streams' night mode switches.

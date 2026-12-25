@@ -69,6 +69,11 @@ impl GuestPermission {
 			Self::ControllerKeyboardMouse => Permissions::CONTROLLER | Permissions::KEYBOARD | Permissions::MOUSE,
 		}
 	}
+
+	/// Whether this lets a guest use its microphone.
+	pub(crate) fn microphone(self) -> bool {
+		self != Self::View
+	}
 }
 
 /// What a joining device streams.
@@ -294,6 +299,8 @@ mod tests {
 		assert!(read("keyboard").is_err());
 		assert_eq!(GuestPermission::default(), GuestPermission::Controller);
 		assert_eq!(GuestPermission::View.input(), 0);
+		assert!(!GuestPermission::View.microphone());
+		assert!(GuestPermission::Controller.microphone());
 		assert_eq!(GuestPermission::ControllerKeyboardMouse.input() & Permissions::TOUCH, 0);
 	}
 

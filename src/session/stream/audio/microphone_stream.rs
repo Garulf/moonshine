@@ -118,6 +118,9 @@ struct Sender {
 	single_framing: bool,
 	/// Its name, for the log.
 	name: String,
+	/// Whether it may use its microphone. Its packets are opened all the same, so that its
+	/// sequence numbers go on once it may.
+	allowed: bool,
 }
 
 #[derive(Default)]
@@ -128,6 +131,14 @@ struct Senders {
 	holder: Option<(u64, Instant)>,
 	/// When each client's packets were dropped last, while another's played.
 	dropped: HashMap<u64, Instant>,
+}
+
+impl Senders {
+	/// Client `id` holds the microphone no longer, and does not wait for it.
+	fn let_go(&mut self, id: u64) {
+		self.dropped.remove(&id);
+		self.holder.take_if(|(holder, _)| *holder == id);
+	}
 }
 
 /// The clients whose microphones the session takes, on the one microphone port: the owner's and
@@ -152,18 +163,27 @@ impl MicrophoneSenders {
 			keys_rx,
 			single_framing,
 			name,
+			allowed: true,
 		});
 		id
+	}
+
+	/// Let client `id` use its microphone, or no longer.
+	pub fn allow(&self, id: u64, allowed: bool) {
+		let mut senders = self.lock();
+		if let Some(sender) = senders.senders.iter_mut().find(|sender| sender.id == id) {
+			sender.allowed = allowed;
+		}
+		if !allowed {
+			senders.let_go(id);
+		}
 	}
 
 	/// Stop taking a client's microphone.
 	pub fn remove(&self, id: u64) {
 		let mut senders = self.lock();
 		senders.senders.retain(|sender| sender.id != id);
-		senders.dropped.remove(&id);
-		if senders.holder.is_some_and(|(holder, _)| holder == id) {
-			senders.holder = None;
-		}
+		senders.let_go(id);
 	}
 
 	/// Whether client `id`'s microphone reaches the host while another's plays.
@@ -182,6 +202,9 @@ impl MicrophoneSenders {
 	/// Whether client `id` may play now, and if so it holds the microphone.
 	fn hold(&self, id: u64, now: Instant) -> bool {
 		let mut senders = self.lock();
+		if !senders.senders.iter().any(|sender| sender.id == id && sender.allowed) {
+			return false;
+		}
 		match senders.holder {
 			Some((holder, at)) if holder != id && now.duration_since(at) < HOLD => {
 				senders.dropped.insert(id, now);
@@ -311,7 +334,7 @@ impl Receiver {
 			tracing::info!("Receiving the microphone of {name}.");
 		}
 		if !self.senders.hold(id, now) {
-			tracing::trace!("Dropping the microphone of {name}: another one plays.");
+			tracing::trace!("Dropping the microphone of {name}: it may not play now.");
 			return None;
 		}
 		// Another client's microphone continues the stream's numbers.
@@ -532,6 +555,33 @@ mod tests {
 				.receive(&datagram_for([2; 16], 20, 10, &[1; 30]), guest_address, later + HOLD)
 				.is_none()
 		);
+	}
+
+	#[test]
+	fn a_client_that_may_not_speak_does_not_keep_others_from_it() {
+		let senders = MicrophoneSenders::default();
+		let owner = senders.add(keys([1; 16], 10), true, "owner".to_string());
+		let guest = senders.add(keys([2; 16], 20), true, "guest".to_string());
+		let mut receiver = Receiver::new(senders.clone());
+		let (owner_address, guest_address) = ("10.0.0.1:5000".parse().unwrap(), "10.0.0.2:6000".parse().unwrap());
+		let now = Instant::now();
+		let mut guest_plays = |sequence| {
+			let datagram = datagram_for([2; 16], 20, sequence, &[2; 30]);
+			receiver.receive(&datagram, guest_address, now).is_some()
+		};
+
+		senders.allow(guest, false);
+		assert!(!guest_plays(1));
+		assert!(!senders.busy(guest), "no other microphone keeps it from playing");
+		senders.allow(guest, true);
+		assert!(guest_plays(2));
+
+		// It loses the permission while it plays: the owner need not wait for it to be quiet.
+		senders.allow(guest, false);
+		assert!(!guest_plays(3));
+		let owners = datagram_for([1; 16], 10, 100, &[1; 30]);
+		assert!(receiver.receive(&owners, owner_address, now).is_some());
+		assert!(!senders.busy(owner));
 	}
 
 	#[test]

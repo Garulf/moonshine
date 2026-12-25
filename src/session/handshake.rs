@@ -90,6 +90,7 @@ impl GuestHandshake {
 			name: self.name.clone(),
 			device_input,
 			input,
+			microphone: self.permission.is_none_or(GuestPermission::microphone),
 			media: self.choices.media,
 			gamepad: self.choices.gamepad,
 			fingerprint: self.fingerprint.clone(),
@@ -416,6 +417,25 @@ mod tests {
 				..Default::default()
 			},
 		)
+	}
+
+	#[test]
+	fn a_guest_that_only_watches_gets_no_microphone() {
+		let microphone = |permission, media| {
+			let choices = GuestChoices {
+				media,
+				gamepad: None,
+				second_screen: false,
+			};
+			GuestHandshake::new(1, "guest", permission, Permissions::ALL, "a", choices, &keys(1))
+				.device()
+				.microphone
+		};
+		for media in [GuestMedia::Full, GuestMedia::InputOnly, GuestMedia::MicOnly] {
+			assert!(!microphone(Some(GuestPermission::View), media));
+			assert!(microphone(Some(GuestPermission::Controller), media));
+			assert!(microphone(None, media));
+		}
 	}
 
 	#[test]

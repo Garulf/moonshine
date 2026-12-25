@@ -1265,6 +1265,7 @@ impl SessionManager {
 					&& let Some(link) = active.guest(id)
 				{
 					link.input.set_permissions(link.device_input & permission.input());
+					active.allow_microphone(&link, permission.microphone());
 				}
 			},
 			Action::KeyboardMouse(id) => {

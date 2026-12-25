@@ -530,6 +530,7 @@ impl ActiveSession {
 			name,
 			device_input,
 			input: input_permissions,
+			microphone: may_speak,
 			media,
 			gamepad,
 			fingerprint,
@@ -629,7 +630,7 @@ impl ActiveSession {
 			None
 		} else {
 			self.audio_port
-				.add_guest_microphone(&audio, keys_rx.clone(), &name, &guest_stop)
+				.add_guest_microphone(&audio, keys_rx.clone(), &name, may_speak, &guest_stop)
 		};
 		self.controls.guests.add(Arc::new(GuestLink {
 			id,
@@ -651,6 +652,13 @@ impl ActiveSession {
 	/// Whether microphone `id` reaches the host while another plays.
 	pub(crate) fn microphone_busy(&self, id: Option<u64>) -> bool {
 		id.is_some_and(|id| self.audio_port.microphone_busy(id))
+	}
+
+	/// Let guest `guest` use its microphone, or no longer.
+	pub(crate) fn allow_microphone(&self, guest: &GuestLink, allowed: bool) {
+		if let Some(id) = guest.microphone {
+			self.audio_port.allow_microphone(id, allowed);
+		}
 	}
 
 	/// The session's compositor, for its clipboard.
@@ -758,6 +766,8 @@ pub(crate) struct GuestDevice {
 	pub device_input: u32,
 	/// The inputs it may send now: those, as far as its guest permission goes.
 	pub input: u32,
+	/// Whether its guest permission lets it use its microphone.
+	pub microphone: bool,
 	/// What it streams.
 	pub media: crate::session::stream::control::guests::GuestMedia,
 	/// The virtual pad it picked for its pads.
