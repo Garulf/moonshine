@@ -131,10 +131,7 @@ pub(crate) fn scan_lutris_applications(config: &LutrisApplicationScannerConfig) 
 
 	let mut stores = store_games(&conn);
 
-	let coverart_dir = dirs::data_dir()
-		.unwrap_or_else(|| PathBuf::from("."))
-		.join("lutris")
-		.join("coverart");
+	let coverart_dir = db_path.with_file_name("coverart");
 
 	let coverart_set = if coverart_dir.exists() {
 		std::fs::read_dir(&coverart_dir)
@@ -201,6 +198,27 @@ pub(crate) fn scan_lutris_applications(config: &LutrisApplicationScannerConfig) 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn the_cover_art_is_next_to_the_database() {
+		let folder = tempfile::tempdir().unwrap();
+		let pga_db = folder.path().join("pga.db");
+		Connection::open(&pga_db)
+			.unwrap()
+			.execute_batch(
+				"CREATE TABLE games (id INTEGER, name TEXT, slug TEXT, directory TEXT, installed INTEGER);
+				 INSERT INTO games VALUES (1, 'A Game', 'a-game', NULL, 1);",
+			)
+			.unwrap();
+		let cover = folder.path().join("coverart/a-game.jpg");
+		std::fs::create_dir(cover.parent().unwrap()).unwrap();
+		std::fs::write(&cover, "").unwrap();
+
+		let config: LutrisApplicationScannerConfig =
+			serde_json::from_value(serde_json::json!({ "pga_db": pga_db, "command": ["lutris"] })).unwrap();
+		let applications = scan_lutris_applications(&config).unwrap();
+		assert_eq!(applications[0].boxart, Some(cover));
+	}
 
 	#[test]
 	fn games_come_with_their_store_and_play_time() {
