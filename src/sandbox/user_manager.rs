@@ -7,8 +7,9 @@
 //! - in a private `$XDG_RUNTIME_DIR` (a tmpfs), so that its sockets cannot replace the desktop's.
 //!   Its D-Bus socket is the applications' session bus, so that `systemctl --user` and the D-Bus
 //!   clients of systemd reach the same manager;
-//! - in a cgroup of its own, below Moonshine's. A user manager must create its own cgroups, so
-//!   this needs a delegated cgroup (`Delegate=yes` in Moonshine's service);
+//! - in a cgroup of its own, beside Moonshine's (`DelegateSubgroup=` in Moonshine's service), or
+//!   below it. A user manager must create its own cgroups, so this needs a delegated cgroup
+//!   (`Delegate=yes`). Beside Moonshine's, Moonshine gets the CPU before the applications;
 //! - with a target of Moonshine's own instead of `default.target`, so that it does not start the
 //!   desktop's user services. PipeWire is masked: it would take the audio of the games, which
 //!   must go to the session's own PipeWire (bound into the private runtime folder).
@@ -101,7 +102,12 @@ pub(super) fn find_systemd() -> Option<PathBuf> {
 	Some(path.canonicalize().unwrap_or(path))
 }
 
-/// A cgroup for one sandbox, below Moonshine's own. Removed when it drops.
+/// Moonshine's CPU weight when the sandbox has a cgroup beside it; the sandbox has the kernel's
+/// default of 100. Capture, encode, send and sound need little CPU, but at once, also while a game
+/// uses every core.
+const OWN_CPU_WEIGHT: &str = "1000";
+
+/// A cgroup for one sandbox, beside or below Moonshine's own. Removed when it drops.
 pub(super) struct SandboxCgroup {
 	path: PathBuf,
 	/// The v2 path, as `/proc/self/cgroup` shows it.
@@ -129,8 +135,13 @@ impl SandboxCgroup {
 			std::process::id(),
 			NEXT.fetch_add(1, Ordering::Relaxed)
 		);
-		let cgroup = format!("{}/{name}", own.trim_end_matches('/'));
-		let path = Path::new("/sys/fs/cgroup").join(cgroup.trim_start_matches('/'));
+		let root = Path::new("/sys/fs/cgroup");
+		let parent = weighted_parent(root, own).unwrap_or_else(|e| {
+			tracing::debug!("Moonshine gets no more CPU than the applications: {e}");
+			own.trim_end_matches('/')
+		});
+		let cgroup = format!("{parent}/{name}");
+		let path = root.join(cgroup.trim_start_matches('/'));
 		std::fs::create_dir(&path)
 			.map_err(|e| CgroupError::io(format!("cannot create the cgroup {}: {e}", path.display()), &e))?;
 		let procs = std::fs::OpenOptions::new()
@@ -219,6 +230,21 @@ fn remove_tree(path: &Path) -> std::io::Result<()> {
 		Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
 		result => result,
 	}
+}
+
+/// The cgroup that holds Moonshine's cgroup `own`, for a sandbox beside it, once it shares the CPU
+/// by weight. The service delegates it when Moonshine runs in a subgroup (`DelegateSubgroup=`).
+///
+/// An error leaves the sandbox below Moonshine's cgroup, where all processes share the CPU alike.
+fn weighted_parent<'a>(root: &Path, own: &'a str) -> std::io::Result<&'a str> {
+	let (parent, _) = own
+		.rsplit_once('/')
+		.filter(|(parent, _)| parent.ends_with(".service"))
+		.ok_or_else(|| std::io::Error::other(format!("{own} is no subgroup of a service")))?;
+	let directory = |cgroup: &str| root.join(cgroup.trim_start_matches('/'));
+	std::fs::write(directory(parent).join("cgroup.subtree_control"), "+cpu")?;
+	std::fs::write(directory(own).join("cpu.weight"), OWN_CPU_WEIGHT)?;
+	Ok(parent)
 }
 
 /// The cgroup v2 path in the contents of `/proc/self/cgroup`.
@@ -363,6 +389,35 @@ mod tests {
 		let contents = "1:name=systemd:/old\n0::/system.slice/moonshine@me.service/main\n";
 		assert_eq!(own_cgroup(contents), Some("/system.slice/moonshine@me.service/main"));
 		assert_eq!(own_cgroup("1:cpu:/x\n"), None);
+	}
+
+	#[test]
+	fn a_sandbox_goes_beside_moonshine_in_a_delegated_service() {
+		let root = tempfile::tempdir().unwrap();
+		let service = root.path().join("system.slice/moonshine@me.service");
+		std::fs::create_dir_all(service.join("main")).unwrap();
+		let own = "/system.slice/moonshine@me.service/main";
+		assert_eq!(
+			weighted_parent(root.path(), own).unwrap(),
+			"/system.slice/moonshine@me.service"
+		);
+		let read = |file: &str| std::fs::read_to_string(service.join(file)).unwrap();
+		assert_eq!(read("cgroup.subtree_control"), "+cpu");
+		assert_eq!(read("main/cpu.weight"), OWN_CPU_WEIGHT);
+	}
+
+	#[test]
+	fn a_sandbox_stays_below_moonshine_without_a_subgroup_of_a_service() {
+		let root = tempfile::tempdir().unwrap();
+		for own in [
+			"/system.slice/moonshine@me.service",
+			"/user.slice/session-1.scope/x",
+			"/",
+		] {
+			assert!(weighted_parent(root.path(), own).is_err(), "{own}");
+		}
+		// Not delegated: the files cannot be written.
+		assert!(weighted_parent(root.path(), "/a.service/main").is_err());
 	}
 
 	#[test]
