@@ -72,6 +72,7 @@ pub(crate) fn scan_desktop_applications(
 ) -> Result<Vec<ApplicationConfig>, ()> {
 	let mut applications = Vec::new();
 	let mut dedupe_keys = std::collections::HashSet::new();
+	let mut desktop_file_ids = std::collections::HashSet::new();
 
 	for directory in &config.directories {
 		let Ok(directory) = super::resolve_path(directory, config.profile.as_deref()) else {
@@ -101,6 +102,11 @@ pub(crate) fn scan_desktop_applications(
 				continue;
 			}
 
+			// The first file with an ID replaces the others, also when it hides the application.
+			if desktop_file_id(entry.path()).is_some_and(|id| !desktop_file_ids.insert(id)) {
+				continue;
+			}
+
 			let Some(application) = parse_desktop_application(entry.path(), config, icons)? else {
 				continue;
 			};
@@ -116,6 +122,23 @@ pub(crate) fn scan_desktop_applications(
 	}
 
 	Ok(applications)
+}
+
+/// The desktop file ID: the path below the `applications` folder, with dashes for slashes. A file
+/// elsewhere has none, and files that share a name there are different applications.
+fn desktop_file_id(path: &Path) -> Option<String> {
+	let (_, relative) = path.to_str()?.rsplit_once("/applications/")?;
+	Some(relative.replace('/', "-"))
+}
+
+/// The entry's `Path`, when the application can start there. In a profile, the folder must exist in
+/// the profile's home folder too.
+fn working_directory(entry: &DesktopEntry, profile: Option<&str>) -> Option<PathBuf> {
+	let path = Path::new(entry.path()?.trim());
+	let usable = path.is_absolute()
+		&& path.is_dir()
+		&& super::resolve_path(path, profile).is_ok_and(|in_profile| in_profile.is_dir());
+	usable.then(|| path.to_path_buf())
 }
 
 /// Fingerprint of the `.desktop` files in the configured directories.
@@ -185,7 +208,7 @@ fn parse_desktop_application(
 		launch_timeout_secs: config.launch_timeout_secs,
 		env: config.env.clone(),
 		steam_integration: false,
-		working_directory: None,
+		working_directory: working_directory(&entry, config.profile.as_deref()),
 	}))
 }
 
@@ -290,6 +313,10 @@ impl DesktopEntry {
 
 	fn exec(&self) -> Option<&str> {
 		self.fields.get("Exec").map(String::as_str)
+	}
+
+	fn path(&self) -> Option<&str> {
+		self.fields.get("Path").map(String::as_str)
 	}
 
 	fn try_exec(&self) -> Option<&str> {
@@ -533,12 +560,14 @@ impl IconIndex {
 
 	/// The best icon with this name.
 	pub(super) fn find(&self, icon: &str) -> Option<PathBuf> {
-		let name = Path::new(icon)
-			.file_stem()
+		// In a name such as org.gimp.GIMP, the last part is no file extension.
+		let file = Some(Path::new(icon)).filter(|path| has_image_extension(path));
+		let extension = file.and_then(Path::extension);
+		let name = file
+			.and_then(Path::file_stem)
 			.and_then(|stem| stem.to_str())
 			.unwrap_or(icon)
 			.to_ascii_lowercase();
-		let extension = Path::new(icon).extension();
 
 		let mut best: Option<(i32, &PathBuf)> = None;
 		for path in self.paths().get(&name)? {
@@ -847,6 +876,74 @@ Icon=moonshine
 		assert_eq!(icons.find("game.JPG"), Some(PathBuf::from(photo)));
 		assert_eq!(icons.find("game.webp"), None);
 		assert_eq!(icons.find("other"), None);
+	}
+
+	#[test]
+	fn an_icon_name_can_have_dots() {
+		let gimp = "/share/icons/hicolor/64x64/apps/org.gimp.GIMP.png";
+		let icons = index_of(&[gimp]);
+		assert_eq!(icons.find("org.gimp.GIMP"), Some(PathBuf::from(gimp)));
+		assert_eq!(icons.find("org.gimp"), None);
+	}
+
+	#[test]
+	fn a_users_entry_replaces_the_systems() {
+		let tempdir = tempdir().unwrap();
+		let user = tempdir.path().join("user/applications");
+		let system = tempdir.path().join("system/applications");
+		let entry = |name: &str, more: &str| {
+			format!("[Desktop Entry]\nType=Application\nName={name}\nExec=/usr/bin/{name} {more}\n")
+		};
+		write_file(&user.join("browser.desktop"), &entry("Browser", "--private"));
+		write_file(&user.join("kde/mail.desktop"), &entry("Mail", "\nHidden=true"));
+		write_file(&system.join("browser.desktop"), &entry("Browser", ""));
+		write_file(&system.join("kde-mail.desktop"), &entry("Mail", ""));
+		write_file(&system.join("mail.desktop"), &entry("Other", ""));
+
+		let applications =
+			scan_desktop_applications(&scanner_config(vec![user, system]), &IconIndex::default()).unwrap();
+		let mut commands: Vec<String> = applications.iter().map(|app| app.command.join(" ")).collect();
+		commands.sort();
+		assert_eq!(commands, ["/usr/bin/Browser --private", "/usr/bin/Other"]);
+	}
+
+	#[test]
+	fn files_with_one_name_outside_applications_folders_all_count() {
+		let tempdir = tempdir().unwrap();
+		let folders = ["a", "b"].map(|name| tempdir.path().join(name));
+		for folder in &folders {
+			write_file(
+				&folder.join("game.desktop"),
+				&format!(
+					"[Desktop Entry]\nType=Application\nName=Game\nExec={}/run\n",
+					folder.display()
+				),
+			);
+		}
+		let applications = scan_desktop_applications(&scanner_config(folders.to_vec()), &IconIndex::default()).unwrap();
+		assert_eq!(applications.len(), 2);
+	}
+
+	#[test]
+	fn applications_start_in_the_folder_of_their_entry() {
+		let tempdir = tempdir().unwrap();
+		let start_in = |path: &str| {
+			write_file(
+				&tempdir.path().join("game.desktop"),
+				&format!("[Desktop Entry]\nType=Application\nName=Game\nExec=game\nPath={path}\n"),
+			);
+			let config = scanner_config(vec![tempdir.path().to_path_buf()]);
+			let applications = scan_desktop_applications(&config, &IconIndex::default()).unwrap();
+			applications[0].working_directory.clone()
+		};
+		assert_eq!(
+			start_in(tempdir.path().to_str().unwrap()),
+			Some(tempdir.path().to_path_buf())
+		);
+		// Such a folder would stop the launch.
+		assert_eq!(start_in(tempdir.path().join("missing").to_str().unwrap()), None);
+		assert_eq!(start_in("relative"), None);
+		assert_eq!(start_in(""), None);
 	}
 
 	#[test]
