@@ -311,7 +311,8 @@ impl SessionManagerInner {
 				.saturating_add(Duration::from_secs(SESSION_SHUTDOWN_TIMEOUT_SECS)),
 		});
 		if let Some(dvr) = &self.dvr {
-			dvr.untap();
+			// Moonshine stops once the recording is on the disk.
+			dvr.untap(self.shutdown.delay_shutdown_token().ok());
 		}
 		// What devices were told about this game is old news now; its guests learn it ended.
 		self.last_failures.clear();

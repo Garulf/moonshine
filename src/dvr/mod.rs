@@ -18,6 +18,7 @@ pub mod mp4;
 use std::collections::VecDeque;
 use std::io::{BufWriter, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -195,12 +196,45 @@ enum Sample {
 	Audio(AudioPacket),
 }
 
+impl Sample {
+	fn len(&self) -> usize {
+		match self {
+			Self::Video(frame) => frame.data.len(),
+			Self::Audio(packet) => packet.data.len(),
+		}
+	}
+}
+
+/// The most that may wait for a recording's writer, in bytes. The disk is too slow for the stream
+/// when more does.
+const MAX_QUEUED_BYTES: usize = 256 << 20;
+
 /// A recording that runs: its writer thread takes the samples.
 struct Recording {
 	id: String,
 	started: Instant,
-	samples: std::sync::mpsc::Sender<Sample>,
+	/// `None` once the writer fell too far behind: it writes what it has, and finishes the file.
+	samples: Option<std::sync::mpsc::Sender<Sample>>,
+	/// The bytes that wait for the writer.
+	queued: Arc<AtomicUsize>,
 	done: std::sync::mpsc::Receiver<Result<Clip, Reason>>,
+}
+
+impl Recording {
+	fn write(&mut self, sample: Sample) {
+		let Some(samples) = &self.samples else {
+			return;
+		};
+		let bytes = sample.len();
+		if self.queued.fetch_add(bytes, Ordering::Relaxed) + bytes > MAX_QUEUED_BYTES {
+			tracing::warn!("The recording {} ends: the clips folder is too slow for it.", self.id);
+			self.samples = None;
+			return;
+		}
+		if samples.send(sample).is_err() {
+			self.samples = None;
+		}
+	}
 }
 
 /// The owner's stream's replay buffer and recording.
@@ -253,8 +287,8 @@ impl Tap {
 			data: Arc::from(data),
 		};
 		let mut buffer = self.buffer.lock().unwrap();
-		if let Some(recording) = &buffer.recording {
-			let _ = recording.samples.send(Sample::Video(frame.clone()));
+		if let Some(recording) = &mut buffer.recording {
+			recording.write(Sample::Video(frame.clone()));
 		}
 		if key {
 			buffer.last_key = Some(at);
@@ -276,8 +310,8 @@ impl Tap {
 		if buffer.video.is_empty() {
 			return;
 		}
-		if let Some(recording) = &buffer.recording {
-			let _ = recording.samples.send(Sample::Audio(packet.clone()));
+		if let Some(recording) = &mut buffer.recording {
+			recording.write(Sample::Audio(packet.clone()));
 		}
 		buffer.audio.push_back(packet);
 	}
@@ -428,7 +462,7 @@ impl Dvr {
 		let config = self.config();
 		let previous = self.tap.lock().unwrap().take();
 		if let Some(previous) = previous {
-			finish_recording(&previous);
+			finish_recording(&previous, ());
 		}
 		*self.untapped.lock().unwrap() = None;
 		if !config.enabled {
@@ -452,12 +486,13 @@ impl Dvr {
 		Some(tap)
 	}
 
-	/// The stream ended: a recording that runs is finished.
-	pub fn untap(&self) {
+	/// The stream ended: a recording that runs is finished, on a thread of its own. `held` is
+	/// dropped once its file is complete.
+	pub fn untap(&self, held: impl Send + 'static) {
 		let tap = self.tap.lock().unwrap().take();
 		*self.untapped.lock().unwrap() = None;
 		if let Some(tap) = tap {
-			finish_recording(&tap);
+			finish_recording(&tap, held);
 		}
 		self.changed();
 	}
@@ -584,33 +619,39 @@ impl Dvr {
 			.ok_or(Reason::NoKeyframeYet)?;
 		let (samples, received) = std::sync::mpsc::channel();
 		let (finished, done) = std::sync::mpsc::channel();
+		let id = format!("rec-{}", unix_ms());
+		let queued = Arc::new(AtomicUsize::new(0));
+		let mut recording = Recording {
+			id: id.clone(),
+			started: Instant::now(),
+			samples: Some(samples),
+			queued: queued.clone(),
+			done,
+		};
 		for frame in buffer.video.iter().skip(start) {
-			let _ = samples.send(Sample::Video(frame.clone()));
+			recording.write(Sample::Video(frame.clone()));
 		}
 		let first = buffer.video[start].at;
 		for packet in buffer.audio.iter().filter(|packet| packet.at >= first) {
-			let _ = samples.send(Sample::Audio(packet.clone()));
+			recording.write(Sample::Audio(packet.clone()));
 		}
-		let id = format!("rec-{}", unix_ms());
 		let facts = tap.facts.clone();
 		let audio_layout = tap.audio.lock().unwrap().clone();
-		let (thread_id, thread_tap) = (id.clone(), Arc::downgrade(&tap));
+		let thread_tap = Arc::downgrade(&tap);
+		let samples = received.into_iter().inspect(move |sample| {
+			queued.fetch_sub(sample.len(), Ordering::Relaxed);
+		});
 		std::thread::Builder::new()
 			.name("dvr-record".into())
 			.spawn(move || {
-				let result = record(&folder, &thread_id, &facts, audio_layout, received, quota);
+				let result = record(&folder, &id, &facts, audio_layout, samples, quota);
 				if let Some(tap) = thread_tap.upgrade() {
-					tap.recording_ended(&thread_id, &result);
+					tap.recording_ended(&id, &result);
 				}
 				let _ = finished.send(result);
 			})
 			.map_err(|_| Reason::IoError)?;
-		buffer.recording = Some(Recording {
-			id,
-			started: Instant::now(),
-			samples,
-			done,
-		});
+		buffer.recording = Some(recording);
 		drop(buffer);
 		self.changed();
 		Ok(())
@@ -702,15 +743,27 @@ pub fn facts(context: &VideoStreamContext, app_title: &str) -> Option<StreamFact
 	})
 }
 
-/// A recording that runs on `tap` stops, and its file is finished.
-fn finish_recording(tap: &Tap) {
-	let recording = tap.buffer.lock().unwrap().recording.take();
-	if let Some(recording) = recording {
-		drop(recording.samples);
-		match recording.done.recv() {
+/// A recording that runs on `tap` stops, and its file is finished. That can take long on a slow
+/// disk, so nothing waits for it here; `held` is dropped when it is done.
+fn finish_recording(tap: &Tap, held: impl Send + 'static) {
+	let Some(recording) = tap.buffer.lock().unwrap().recording.take() else {
+		return;
+	};
+	let Recording { id, samples, done, .. } = recording;
+	drop(samples);
+	let dvr = tap.dvr.clone();
+	let waiting = std::thread::Builder::new().name("dvr-finish".into()).spawn(move || {
+		let _held = held;
+		match done.recv() {
 			Ok(Ok(clip)) => tracing::info!("The stream ended: saved its recording as {}.", clip.id),
-			_ => tracing::warn!("The stream ended: its recording {} failed.", recording.id),
+			_ => tracing::warn!("The stream ended: its recording {id} failed."),
 		}
+		if let Some(dvr) = dvr.upgrade() {
+			dvr.changed();
+		}
+	});
+	if let Err(e) = waiting {
+		tracing::warn!("Nothing waits for the stream's recording to finish: {e}");
 	}
 }
 
@@ -1031,14 +1084,14 @@ fn record(
 	id: &str,
 	facts: &StreamFacts,
 	audio_layout: Option<(OpusLayout, u32)>,
-	samples: std::sync::mpsc::Receiver<Sample>,
+	mut samples: impl Iterator<Item = Sample>,
 	quota: u64,
 ) -> Result<Clip, Reason> {
 	let first = loop {
-		match samples.recv() {
-			Ok(Sample::Video(frame)) if frame.key => break frame,
-			Ok(_) => continue,
-			Err(_) => return Err(Reason::NoKeyframeYet),
+		match samples.next() {
+			Some(Sample::Video(frame)) if frame.key => break frame,
+			Some(_) => continue,
+			None => return Err(Reason::NoKeyframeYet),
 		}
 	};
 	let mut writer = ClipWriter::new(folder, id, facts, audio_layout, &first)?;
@@ -1185,7 +1238,7 @@ mod tests {
 		assert!(!dvr.delete(&clips[0].id));
 		assert!(!dvr.delete("../../etc"));
 		assert_eq!(dvr.clips().len(), 1);
-		dvr.untap();
+		dvr.untap(());
 		assert_eq!(dvr.status().reason, Reason::NotStreaming);
 	}
 
@@ -1236,6 +1289,58 @@ mod tests {
 		assert!((990..=1010).contains(&clips[0].duration_ms), "{}", clips[0].duration_ms);
 		assert!(!folder.path().join(format!("{}.journal", clips[0].id)).exists());
 		assert_eq!(dvr.start_recording(), Err(Reason::QuotaExceeded));
+	}
+
+	/// A recording whose writer is the test.
+	fn recording() -> (
+		Recording,
+		std::sync::mpsc::Receiver<Sample>,
+		std::sync::mpsc::Sender<Result<Clip, Reason>>,
+	) {
+		let (samples, received) = std::sync::mpsc::channel();
+		let (finished, done) = std::sync::mpsc::channel();
+		let recording = Recording {
+			id: "rec-1234567890".into(),
+			started: Instant::now(),
+			samples: Some(samples),
+			queued: Arc::default(),
+			done,
+		};
+		(recording, received, finished)
+	}
+
+	#[test]
+	fn the_end_of_a_stream_does_not_wait_for_its_recording() {
+		let folder = tempfile::tempdir().unwrap();
+		let dvr = dvr(folder.path());
+		let tap = dvr.tap(Some(facts())).unwrap();
+		let (recording, _received, finished) = recording();
+		tap.buffer.lock().unwrap().recording = Some(recording);
+		let (held, released) = std::sync::mpsc::channel::<()>();
+		dvr.untap(held);
+		assert_eq!(dvr.status().reason, Reason::NotStreaming);
+		// What the caller handed over is kept until the file is complete.
+		assert_eq!(released.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+		finished.send(Err(Reason::IoError)).unwrap();
+		assert_eq!(
+			released.recv_timeout(Duration::from_secs(10)),
+			Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+		);
+	}
+
+	#[test]
+	fn a_recording_ends_when_its_writer_falls_behind() {
+		let (mut recording, received, _finished) = recording();
+		let frame = VideoFrame {
+			at: Instant::now(),
+			key: true,
+			data: Arc::from(vec![0; 1 << 20]),
+		};
+		for _ in 0..300 {
+			recording.write(Sample::Video(frame.clone()));
+		}
+		assert!(recording.samples.is_none());
+		assert_eq!(received.try_iter().count(), 256);
 	}
 
 	#[test]

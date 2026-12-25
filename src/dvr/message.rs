@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::{Clip, Dvr, Reason, Status};
 use crate::session::stream::control::FeedbackCommand;
@@ -109,6 +109,8 @@ pub fn clip(id: u32, result: &Result<Clip, Reason>) -> Vec<u8> {
 pub(crate) struct DvrMessages {
 	dvr: Arc<Dvr>,
 	changes: watch::Receiver<u64>,
+	/// The state being read, which waits for the clips folder.
+	status: Option<oneshot::Receiver<Status>>,
 	answers: mpsc::Sender<FeedbackCommand>,
 }
 
@@ -116,18 +118,27 @@ impl DvrMessages {
 	pub fn new(dvr: Arc<Dvr>, answers: mpsc::Sender<FeedbackCommand>) -> Self {
 		Self {
 			changes: dvr.subscribe(),
+			status: None,
 			dvr,
 			answers,
 		}
 	}
 
 	/// The DVR's state, when it changed (a clip or recording from here or from the native API).
+	/// It comes with a later call than the change, once it is read.
 	pub fn poll(&mut self) -> Option<Vec<u8>> {
-		if !self.changes.has_changed().unwrap_or(false) {
-			return None;
+		if self.status.is_none() && self.changes.has_changed().unwrap_or(false) {
+			self.changes.borrow_and_update();
+			let (status, read) = oneshot::channel();
+			let dvr = self.dvr.clone();
+			tokio::task::spawn_blocking(move || status.send(dvr.status()));
+			self.status = Some(read);
 		}
-		self.changes.borrow_and_update();
-		Some(state(0, &self.dvr.status()))
+		let status = self.status.as_mut()?.try_recv();
+		if !matches!(status, Err(oneshot::error::TryRecvError::Empty)) {
+			self.status = None;
+		}
+		status.ok().map(|status| state(0, &status))
 	}
 
 	/// Do what the client asks for. A clip takes a while, so the answer comes from its own task.
@@ -138,10 +149,17 @@ impl DvrMessages {
 		let (dvr, answers) = (self.dvr.clone(), self.answers.clone());
 		tokio::spawn(async move {
 			let body = match request.op {
-				Op::Query => state(request.id, &dvr.status()),
-				Op::StartRecord => match dvr.start_recording() {
-					Ok(()) => state(request.id, &dvr.status()),
-					Err(reason) => clip(request.id, &Err(reason)),
+				Op::Query | Op::StartRecord => {
+					let status = tokio::task::spawn_blocking(move || {
+						if request.op == Op::StartRecord {
+							dvr.start_recording()?;
+						}
+						Ok(dvr.status())
+					});
+					match status.await.unwrap_or(Err(Reason::IoError)) {
+						Ok(status) => state(request.id, &status),
+						Err(reason) => clip(request.id, &Err(reason)),
+					}
 				},
 				Op::SaveClip => {
 					let seconds = (request.seconds > 0).then_some(u32::from(request.seconds));
@@ -158,6 +176,26 @@ impl DvrMessages {
 mod tests {
 	use super::*;
 	use crate::dvr::State;
+
+	#[tokio::test]
+	async fn a_change_is_told_once() {
+		let dvr = Dvr::new(crate::dvr::DvrConfig::default());
+		let mut messages = DvrMessages::new(dvr.clone(), mpsc::channel(1).0);
+		assert_eq!(messages.poll(), None);
+		dvr.set_config(dvr.config());
+		let told = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+			loop {
+				if let Some(told) = messages.poll() {
+					break told;
+				}
+				tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+			}
+		})
+		.await
+		.expect("the change was not told");
+		assert_eq!(told, state(0, &dvr.status()));
+		assert_eq!(messages.poll(), None);
+	}
 
 	#[test]
 	fn frames_have_their_layout() {
