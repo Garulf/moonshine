@@ -559,7 +559,7 @@ class Player {
     if (this.closed) return;
     if (!codecs.length) {
       return this.fail(this.options.codec
-        ? `This browser cannot decode ${CODEC_NAMES[this.options.codec]}. Select another codec in the advanced options.`
+        ? `This browser cannot decode ${CODEC_NAMES[this.options.codec]}. Select another codec in the stream settings.`
         : "This browser can decode none of the video codecs. Check that hardware decoding is on.");
     }
 
@@ -621,7 +621,7 @@ class Player {
     this.streamWidth = params.width;
     this.streamHeight = params.height;
     if (params.codec === "pyrowave") {
-      if (this.useVideo) return this.fail("The session streams PyroWave. Select PyroWave in the advanced options to stream it here.");
+      if (this.useVideo) return this.fail("The session streams PyroWave. Select PyroWave in the stream settings to stream it here.");
       try {
         this.renderer = await PyroWaveRenderer.create(this.view, message => this.fail(`The GPU stopped: ${message}`));
       } catch (e) {

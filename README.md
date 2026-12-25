@@ -211,9 +211,9 @@ To open it through a reverse proxy, see [TIPS.md](TIPS.md#open-the-control-panel
 Select **Play** at the top of the control panel's menu, or open http://localhost:47990/play .
 It works in Chrome, Edge and Firefox.
 
-The advanced options set the resolution, frame rate, bitrate, HDR, video codec, audio channels and the captured mouse (raw for games, or accelerated for desktop work). By default, the stream uses the size of the screen, 60 fps and the bitrate that Moonlight would use. HDR, the codec and the audio are automatic: the stream uses what both this computer and the browser support.
-Turn on **Remember these options for this application** to use other options for one application, for example a lower resolution for a demanding game.
-**PyroWave** is a wavelet codec that the GPU encodes and the browser decodes with WebGPU, for the least delay. Nightjar supports it too, Moonlight does not. It needs 5 to 10 times the bitrate of the other codecs (about 125 Mb/s at 1080p60), so use it on a wired network. Select it in the advanced options, with full chroma (4:4:4) if you want sharp text.
+**Defaults** at the top of the page sets the resolution, frame rate, bitrate, HDR, video codec, audio channels and the captured mouse (raw for games, or accelerated for desktop work). By default, the stream uses the size of the screen, 60 fps and the bitrate that Moonlight would use. HDR, the codec and the audio are automatic: the stream uses what both this computer and the browser support.
+To use other settings for one application, for example a lower resolution for a demanding game, select its **Settings** and turn on **Use own settings**.
+**PyroWave** is a wavelet codec that the GPU encodes and the browser decodes with WebGPU, for the least delay. Nightjar supports it too, Moonlight does not. It needs 5 to 10 times the bitrate of the other codecs (about 125 Mb/s at 1080p60), so use it on a wired network. Select it in the settings, with full chroma (4:4:4) if you want sharp text.
 Only Chrome and Edge show HDR in HDR.
 **Show statistics** shows the frame rate, bitrate, decode time, round trip and loss on top of the stream; Ctrl+Alt+Shift+S shows or hides them during the stream.
 
