@@ -10,6 +10,12 @@ use rayon::prelude::*;
 
 /// The bytes to multiply from which more than one thread is worth it.
 const PARALLEL_WORK: usize = 1_000_000;
+/// The data shards that are multiplied into every row before the next ones: few enough to stay in
+/// the fastest cache together with the rows.
+const DATA_SHARDS_AT_ONCE: usize = 8;
+/// The parity shards of one thread's turn. With fewer, each data shard is read from memory again
+/// too often; with more, a block has too few turns to share out.
+const ROWS_PER_TURN: usize = 4;
 
 /// Write the parity of the first `data_shards` shards of a block into the rest of its shards.
 ///
@@ -18,22 +24,29 @@ pub(crate) fn write_parity(shards: &mut [&mut [u8]], data_shards: usize) {
 	let (data, parity) = shards.split_at_mut(data_shards);
 	let data = &*data;
 	let parity_shards = parity.len();
-	let write_row = |(row, out): (usize, &mut &mut [u8])| {
-		for (column, input) in data.iter().enumerate() {
-			let coefficient = galois::div(1, ((parity_shards + column) ^ row) as u8);
-			if column == 0 {
-				galois::mul_slice(coefficient, input, out);
-			} else {
-				galois::mul_slice_xor(coefficient, input, out);
+	let write_rows = |first_row: usize, rows: &mut [&mut [u8]]| {
+		for (group, inputs) in data.chunks(DATA_SHARDS_AT_ONCE).enumerate() {
+			for (row, out) in (first_row..).zip(rows.iter_mut()) {
+				for (column, input) in (group * DATA_SHARDS_AT_ONCE..).zip(inputs) {
+					let coefficient = galois::div(1, ((parity_shards + column) ^ row) as u8);
+					if column == 0 {
+						galois::mul_slice(coefficient, input, out);
+					} else {
+						galois::mul_slice_xor(coefficient, input, out);
+					}
+				}
 			}
 		}
 	};
 
 	let work = parity_shards * data.iter().map(|shard| shard.len()).sum::<usize>();
 	if work > PARALLEL_WORK {
-		parity.par_iter_mut().enumerate().for_each(write_row);
+		parity
+			.par_chunks_mut(ROWS_PER_TURN)
+			.enumerate()
+			.for_each(|(turn, rows)| write_rows(turn * ROWS_PER_TURN, rows));
 	} else {
-		parity.iter_mut().enumerate().for_each(write_row);
+		write_rows(0, parity);
 	}
 }
 
