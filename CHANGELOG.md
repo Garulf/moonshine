@@ -45,6 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Take touch on a second screen.
 - Give a controller the right virtual gamepad, and its motion sensors, when another client resumes the session.
 - Let a device upload again after its connection was lost, and take files with long names.
+- Tell the device when the end of an uploaded file does not fit on the disk, instead of keeping a cut-off file.
 - Keep the synced profiles when their file is damaged or cannot be saved.
 - Show the computer in clients on networks that come up after Moonshine started.
 - Send every mouse button from a browser while another one is held, and release the keys that macOS keeps down after a Command shortcut.

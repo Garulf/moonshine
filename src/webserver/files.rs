@@ -408,6 +408,8 @@ pub(super) async fn upload(
 			"The upload ended before all of the file came.",
 		));
 	}
+	// Tells of an error of the last write, such as a full disk, which `sync_all` leaves out.
+	file.flush().await.map_err(failed)?;
 	file.sync_all().await.map_err(failed)?;
 	drop(file);
 
