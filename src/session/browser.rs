@@ -448,6 +448,8 @@ async fn run_browser_client(
 	// `stream_timeout` without one.
 	if attachment.load(Ordering::Relaxed) == generation {
 		tracing::info!("The browser detached from the session.");
+		// A lost connection can leave keys, buttons and sticks held.
+		controls.input.release_all().await;
 		controls.audio.set_sink(AudioSink::GameStream);
 		controls.video.set_sink(VideoSink::GameStream);
 	}
