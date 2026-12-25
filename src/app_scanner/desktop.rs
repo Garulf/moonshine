@@ -1,3 +1,4 @@
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -67,10 +68,10 @@ const SKIPPED_EXEC_FIELD_CODES: [char; 10] = ['f', 'F', 'u', 'U', 'd', 'D', 'n',
 
 pub(crate) fn scan_desktop_applications(
 	config: &DesktopApplicationScannerConfig,
+	icons: &IconIndex,
 ) -> Result<Vec<ApplicationConfig>, ()> {
 	let mut applications = Vec::new();
 	let mut dedupe_keys = std::collections::HashSet::new();
-	let mut icon_resolver = IconResolver::new(config.resolve_icons);
 
 	for directory in &config.directories {
 		let Ok(directory) = super::resolve_path(directory, config.profile.as_deref()) else {
@@ -100,7 +101,7 @@ pub(crate) fn scan_desktop_applications(
 				continue;
 			}
 
-			let Some(application) = parse_desktop_application(entry.path(), config, &mut icon_resolver)? else {
+			let Some(application) = parse_desktop_application(entry.path(), config, icons)? else {
 				continue;
 			};
 
@@ -135,7 +136,7 @@ pub(crate) fn source_fingerprint(config: &DesktopApplicationScannerConfig) -> So
 fn parse_desktop_application(
 	path: &Path,
 	config: &DesktopApplicationScannerConfig,
-	icon_resolver: &mut IconResolver,
+	icons: &IconIndex,
 ) -> Result<Option<ApplicationConfig>, ()> {
 	let entry = match DesktopEntry::load(path) {
 		Ok(Some(entry)) => entry,
@@ -163,7 +164,11 @@ fn parse_desktop_application(
 		return Ok(None);
 	};
 
-	let boxart = icon_resolver.resolve(entry.icon().map(str::trim).filter(|icon| !icon.is_empty()), path);
+	let boxart = entry
+		.icon()
+		.map(str::trim)
+		.filter(|icon| config.resolve_icons && !icon.is_empty())
+		.and_then(|icon| icons.resolve(icon, path));
 
 	Ok(Some(ApplicationConfig {
 		profile: config.profile.clone(),
@@ -491,128 +496,78 @@ fn is_executable(path: &Path) -> bool {
 	}
 }
 
-#[derive(Clone)]
-struct IconCandidate {
-	path: PathBuf,
-	extension: Option<String>,
-	score: i32,
+/// The icons of the installed icon themes, by lowercase name.
+///
+/// There can be tens of thousands, so they are listed when the first one is looked up, and one
+/// index serves a whole scan.
+#[derive(Default)]
+pub(crate) struct IconIndex {
+	paths: OnceCell<HashMap<String, Vec<PathBuf>>>,
 }
 
-pub(super) struct IconResolver {
-	enabled: bool,
-	cache: HashMap<String, Option<PathBuf>>,
-	index: HashMap<String, Vec<IconCandidate>>,
-}
-
-impl IconResolver {
-	pub(super) fn new(enabled: bool) -> Self {
-		let mut index: HashMap<String, Vec<IconCandidate>> = HashMap::new();
-		if enabled {
+impl IconIndex {
+	fn paths(&self) -> &HashMap<String, Vec<PathBuf>> {
+		self.paths.get_or_init(|| {
+			let mut paths: HashMap<String, Vec<PathBuf>> = HashMap::new();
 			for root in icon_search_roots() {
-				if !root.exists() {
-					continue;
-				}
-
 				for entry in WalkDir::new(root)
 					.follow_links(true)
 					.into_iter()
 					.filter_map(|entry| entry.ok())
-					.filter(|entry| entry.file_type().is_file())
+					.filter(|entry| entry.file_type().is_file() && has_image_extension(entry.path()))
 				{
 					let path = entry.into_path();
-					if !is_supported_image(&path) {
-						continue;
+					if let Some(name) = path.file_stem().and_then(|stem| stem.to_str()) {
+						paths.entry(name.to_ascii_lowercase()).or_default().push(path);
 					}
-
-					let Some(file_stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
-						continue;
-					};
-
-					let extension = path.extension().and_then(|ext| ext.to_str()).map(|s| s.to_string());
-					let score = score_icon_path(&path);
-
-					index
-						.entry(file_stem.to_ascii_lowercase())
-						.or_default()
-						.push(IconCandidate { path, extension, score });
 				}
 			}
-		}
-
-		Self {
-			enabled,
-			cache: HashMap::new(),
-			index,
-		}
+			paths
+		})
 	}
 
-	fn resolve(&mut self, icon: Option<&str>, desktop_file: &Path) -> Option<PathBuf> {
-		if !self.enabled {
-			return None;
-		}
-
-		let icon = icon?;
-		if icon.is_empty() {
-			return None;
-		}
-
-		if let Some(path) = self.resolve_icon_path(icon, desktop_file) {
-			return Some(path);
-		}
-
-		if let Some(cached) = self.cache.get(icon) {
-			return cached.clone();
-		}
-
-		let resolved = self.find_icon_by_name(icon);
-		self.cache.insert(icon.to_string(), resolved.clone());
-		resolved
+	/// The file of a desktop entry's `Icon`: a path, or the name of an icon.
+	fn resolve(&self, icon: &str, desktop_file: &Path) -> Option<PathBuf> {
+		resolve_icon_path(icon, desktop_file).or_else(|| self.find(icon))
 	}
 
-	fn resolve_icon_path(&self, icon: &str, desktop_file: &Path) -> Option<PathBuf> {
-		let icon_path = Path::new(icon);
-		if icon_path.is_absolute() {
-			return is_supported_image(icon_path).then(|| icon_path.to_path_buf());
-		}
-
-		if icon.contains('/') {
-			let path = desktop_file.parent()?.join(icon);
-			return is_supported_image(&path).then_some(path);
-		}
-
-		None
-	}
-
-	pub(super) fn find_icon_by_name(&self, icon: &str) -> Option<PathBuf> {
-		let icon_stem = Path::new(icon)
+	/// The best icon with this name.
+	pub(super) fn find(&self, icon: &str) -> Option<PathBuf> {
+		let name = Path::new(icon)
 			.file_stem()
 			.and_then(|stem| stem.to_str())
 			.unwrap_or(icon)
 			.to_ascii_lowercase();
-		let icon_ext = Path::new(icon).extension().and_then(|extension| extension.to_str());
+		let extension = Path::new(icon).extension();
 
-		let candidates = self.index.get(&icon_stem)?;
-		let mut best_match = None;
-		let mut best_score = i32::MIN;
-
-		for candidate in candidates {
-			if let Some(icon_ext) = icon_ext {
-				let Some(candidate_ext) = &candidate.extension else {
-					continue;
-				};
-				if !candidate_ext.eq_ignore_ascii_case(icon_ext) {
-					continue;
-				}
+		let mut best: Option<(i32, &PathBuf)> = None;
+		for path in self.paths().get(&name)? {
+			if extension.is_some_and(|wanted| !path.extension().is_some_and(|found| found.eq_ignore_ascii_case(wanted)))
+			{
+				continue;
 			}
-
-			if candidate.score > best_score {
-				best_score = candidate.score;
-				best_match = Some(candidate.path.clone());
+			let score = score_icon_path(path);
+			// The first of equally good icons counts.
+			if best.is_none_or(|(best_score, _)| score > best_score) {
+				best = Some((score, path));
 			}
 		}
-
-		best_match
+		best.map(|(_, path)| path.clone())
 	}
+}
+
+fn resolve_icon_path(icon: &str, desktop_file: &Path) -> Option<PathBuf> {
+	let icon_path = Path::new(icon);
+	if icon_path.is_absolute() {
+		return is_supported_image(icon_path).then(|| icon_path.to_path_buf());
+	}
+
+	if icon.contains('/') {
+		let path = desktop_file.parent()?.join(icon);
+		return is_supported_image(&path).then_some(path);
+	}
+
+	None
 }
 
 fn icon_search_roots() -> Vec<PathBuf> {
@@ -648,15 +603,17 @@ fn xdg_data_dirs() -> Vec<PathBuf> {
 }
 
 fn is_supported_image(path: &Path) -> bool {
-	path.is_file()
-		&& path
-			.extension()
-			.and_then(|extension| extension.to_str())
-			.is_some_and(|extension| {
-				SUPPORTED_IMAGE_EXTENSIONS
-					.iter()
-					.any(|supported| supported.eq_ignore_ascii_case(extension))
-			})
+	has_image_extension(path) && path.is_file()
+}
+
+fn has_image_extension(path: &Path) -> bool {
+	path.extension()
+		.and_then(|extension| extension.to_str())
+		.is_some_and(|extension| {
+			SUPPORTED_IMAGE_EXTENSIONS
+				.iter()
+				.any(|supported| supported.eq_ignore_ascii_case(extension))
+		})
 }
 
 fn score_icon_path(path: &Path) -> i32 {
@@ -744,7 +701,7 @@ Exec=/usr/bin/example --flag %U %%done
 "#,
 		);
 
-		let applications = scan_desktop_applications(&scanner_config(vec![app_dir])).unwrap();
+		let applications = scan_desktop_applications(&scanner_config(vec![app_dir]), &IconIndex::default()).unwrap();
 		assert_eq!(applications.len(), 1);
 		assert_eq!(applications[0].title, "Moonshine Game");
 		assert_eq!(applications[0].command, vec!["/usr/bin/example", "--flag", "%done"]);
@@ -784,7 +741,7 @@ Exec=/usr/bin/link
 "#,
 		);
 
-		let applications = scan_desktop_applications(&scanner_config(vec![app_dir])).unwrap();
+		let applications = scan_desktop_applications(&scanner_config(vec![app_dir]), &IconIndex::default()).unwrap();
 		assert!(applications.is_empty());
 	}
 
@@ -802,7 +759,8 @@ Exec=/usr/bin/duplicate --run
 		write_file(&first_dir.join("duplicate.desktop"), contents);
 		write_file(&second_dir.join("duplicate.desktop"), contents);
 
-		let applications = scan_desktop_applications(&scanner_config(vec![first_dir, second_dir])).unwrap();
+		let applications =
+			scan_desktop_applications(&scanner_config(vec![first_dir, second_dir]), &IconIndex::default()).unwrap();
 		assert_eq!(applications.len(), 1);
 	}
 
@@ -844,7 +802,7 @@ Icon=moonshine
 "#,
 		);
 
-		let applications = scan_desktop_applications(&scanner_config(vec![app_dir])).unwrap();
+		let applications = scan_desktop_applications(&scanner_config(vec![app_dir]), &IconIndex::default()).unwrap();
 		assert_eq!(applications.len(), 2);
 		let explicit_application = applications
 			.iter()
@@ -862,6 +820,52 @@ Icon=moonshine
 			Some(value) => unsafe { env::set_var("XDG_DATA_HOME", value) },
 			None => unsafe { env::remove_var("XDG_DATA_HOME") },
 		}
+	}
+
+	fn index_of(paths: &[&str]) -> IconIndex {
+		let mut index: HashMap<String, Vec<PathBuf>> = HashMap::new();
+		for path in paths.iter().map(PathBuf::from) {
+			let name = path.file_stem().unwrap().to_str().unwrap().to_ascii_lowercase();
+			index.entry(name).or_default().push(path);
+		}
+		IconIndex {
+			paths: OnceCell::from(index),
+		}
+	}
+
+	#[test]
+	fn the_best_icon_with_the_name_is_found() {
+		let small = "/share/icons/breeze/16x16/apps/Game.png";
+		let large = "/share/icons/breeze/64x64/apps/game.png";
+		let twin = "/share/icons/other/64x64/apps/game.png";
+		let photo = "/share/icons/breeze/32x32/apps/game.jpg";
+		let icons = index_of(&[small, large, twin, photo]);
+
+		// The largest, and the first of two that are equally good.
+		assert_eq!(icons.find("GAME"), Some(PathBuf::from(large)));
+		// A name with an extension asks for that kind of file.
+		assert_eq!(icons.find("game.JPG"), Some(PathBuf::from(photo)));
+		assert_eq!(icons.find("game.webp"), None);
+		assert_eq!(icons.find("other"), None);
+	}
+
+	#[test]
+	fn icons_are_not_listed_when_none_is_looked_up() {
+		let tempdir = tempdir().unwrap();
+		let art = tempdir.path().join("art.png");
+		write_file(&art, "png");
+		write_file(
+			&tempdir.path().join("game.desktop"),
+			&format!(
+				"[Desktop Entry]\nType=Application\nName=Game\nExec=/usr/bin/game\nIcon={}\n",
+				art.display()
+			),
+		);
+		let icons = IconIndex::default();
+		let applications =
+			scan_desktop_applications(&scanner_config(vec![tempdir.path().to_path_buf()]), &icons).unwrap();
+		assert_eq!(applications[0].boxart, Some(art));
+		assert!(icons.paths.get().is_none());
 	}
 
 	#[test]
@@ -894,7 +898,7 @@ TryExec=moonshine-test
 "#,
 		);
 
-		let applications = scan_desktop_applications(&scanner_config(vec![app_dir])).unwrap();
+		let applications = scan_desktop_applications(&scanner_config(vec![app_dir]), &IconIndex::default()).unwrap();
 		assert_eq!(applications.len(), 1);
 
 		match previous_path {

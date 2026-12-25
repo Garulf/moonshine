@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
 
 use bottles::BottlesApplicationScannerConfig;
-use desktop::DesktopApplicationScannerConfig;
+use desktop::{DesktopApplicationScannerConfig, IconIndex};
 use epic::EpicApplicationScannerConfig;
 use faugus::FaugusApplicationScannerConfig;
 use heroic::HeroicApplicationScannerConfig;
@@ -105,20 +105,26 @@ fn in_profile(path: PathBuf, home: &Path, profile_home: &Path) -> PathBuf {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SourceFingerprint(u64);
 
+/// How the last scan went, with the fingerprint of the source data captured just before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LastScan {
+	Never,
+	Worked(SourceFingerprint),
+	Failed(SourceFingerprint),
+}
+
 /// An application scanner that tracks the state of its source data.
 #[derive(Clone, Debug)]
 pub struct ApplicationScanner {
 	config: ApplicationScannerConfig,
-
-	/// Fingerprint of the source data, captured just before the last scan.
-	last_scan_fingerprint: Option<SourceFingerprint>,
+	last_scan: LastScan,
 }
 
 impl ApplicationScanner {
 	pub fn new(config: ApplicationScannerConfig) -> Self {
 		Self {
 			config,
-			last_scan_fingerprint: None,
+			last_scan: LastScan::Never,
 		}
 	}
 
@@ -126,9 +132,35 @@ impl ApplicationScanner {
 	///
 	/// Compares a fingerprint of the files the scanner reads against the one
 	/// recorded during the last scan, so scans can be skipped entirely while
-	/// nothing changed.
+	/// nothing changed. A failed scan leaves the scanner stale.
 	pub fn needs_reload(&self) -> bool {
-		Some(self.source_fingerprint()) != self.last_scan_fingerprint
+		self.last_scan != LastScan::Worked(self.source_fingerprint())
+	}
+
+	/// Whether scanning again can change the catalog.
+	///
+	/// A scan that failed on the same source data is tried again here, on its own, so that a
+	/// scanner that keeps failing does not make every other scanner scan again as well.
+	pub(crate) fn can_change_catalog(&self) -> bool {
+		let fingerprint = self.source_fingerprint();
+		if self.last_scan == LastScan::Failed(fingerprint) {
+			self.scan(&IconIndex::default()).is_ok()
+		} else {
+			self.last_scan != LastScan::Worked(fingerprint)
+		}
+	}
+
+	/// Read the applications from the source data.
+	fn scan(&self, icons: &IconIndex) -> Result<Vec<ApplicationConfig>, ()> {
+		match &self.config {
+			ApplicationScannerConfig::Steam(config) => steam::scan_steam_applications(config),
+			ApplicationScannerConfig::Desktop(config) => desktop::scan_desktop_applications(config, icons),
+			ApplicationScannerConfig::Lutris(config) => lutris::scan_lutris_applications(config),
+			ApplicationScannerConfig::Heroic(config) => heroic::scan_heroic_applications(config),
+			ApplicationScannerConfig::Epic(config) => epic::scan_epic_applications(config),
+			ApplicationScannerConfig::Bottles(config) => bottles::scan_bottles_applications(config),
+			ApplicationScannerConfig::Faugus(config) => faugus::scan_faugus_applications(config),
+		}
 	}
 
 	/// Fingerprint of the source data this scanner reads.
@@ -195,7 +227,7 @@ pub fn scan_applications(
 	application_scanners: &mut [ApplicationScanner],
 	configured: &[ApplicationConfig],
 ) -> Vec<ApplicationConfig> {
-	scan_applications_by_scanner(application_scanners, configured)
+	scan_applications_by_scanner(application_scanners, configured, &IconIndex::default())
 		.into_iter()
 		.map(|(_, application)| application)
 		.collect()
@@ -206,6 +238,7 @@ pub fn scan_applications(
 pub(crate) fn scan_applications_by_scanner(
 	application_scanners: &mut [ApplicationScanner],
 	configured: &[ApplicationConfig],
+	icons: &IconIndex,
 ) -> Vec<(usize, ApplicationConfig)> {
 	let mut applications = Vec::new();
 	let mut dedupe_keys = HashSet::new();
@@ -216,38 +249,11 @@ pub(crate) fn scan_applications_by_scanner(
 		// while scanning, the next check still reports that a reload is needed.
 		let source_fingerprint = application_scanner.source_fingerprint();
 
-		let scanned_applications = match &application_scanner.config {
-			ApplicationScannerConfig::Steam(config) => match steam::scan_steam_applications(config) {
-				Ok(steam_applications) => steam_applications,
-				Err(()) => continue,
-			},
-			ApplicationScannerConfig::Desktop(config) => match desktop::scan_desktop_applications(config) {
-				Ok(desktop_applications) => desktop_applications,
-				Err(()) => continue,
-			},
-			ApplicationScannerConfig::Lutris(config) => match lutris::scan_lutris_applications(config) {
-				Ok(lutris_applications) => lutris_applications,
-				Err(()) => continue,
-			},
-			ApplicationScannerConfig::Heroic(config) => match heroic::scan_heroic_applications(config) {
-				Ok(heroic_applications) => heroic_applications,
-				Err(()) => continue,
-			},
-			ApplicationScannerConfig::Epic(config) => match epic::scan_epic_applications(config) {
-				Ok(epic_applications) => epic_applications,
-				Err(()) => continue,
-			},
-			ApplicationScannerConfig::Bottles(config) => match bottles::scan_bottles_applications(config) {
-				Ok(bottles_applications) => bottles_applications,
-				Err(()) => continue,
-			},
-			ApplicationScannerConfig::Faugus(config) => match faugus::scan_faugus_applications(config) {
-				Ok(faugus_applications) => faugus_applications,
-				Err(()) => continue,
-			},
+		let Ok(scanned_applications) = application_scanner.scan(icons) else {
+			application_scanner.last_scan = LastScan::Failed(source_fingerprint);
+			continue;
 		};
-
-		application_scanner.last_scan_fingerprint = Some(source_fingerprint);
+		application_scanner.last_scan = LastScan::Worked(source_fingerprint);
 
 		for mut application in scanned_applications {
 			let dedupe_key = (title_key(&application.title), application.command.join("\u{1f}"));
@@ -299,7 +305,8 @@ pub(crate) fn load_catalog(
 	application_scanners: &mut [ApplicationScanner],
 	hidden: &HashSet<String>,
 ) -> Vec<CatalogEntry> {
-	let scanned_applications = scan_applications_by_scanner(application_scanners, configured_applications);
+	let icons = IconIndex::default();
+	let scanned_applications = scan_applications_by_scanner(application_scanners, configured_applications, &icons);
 	tracing::debug!("Adding scanned applications:\n{:#?}", scanned_applications);
 
 	let mut applications: Vec<ApplicationConfig> = configured_applications.to_vec();
@@ -307,7 +314,7 @@ pub(crate) fn load_catalog(
 		.chain(scanned_applications.iter().map(|(index, _)| Some(*index)))
 		.collect();
 	applications.extend(scanned_applications.into_iter().map(|(_, application)| application));
-	resolve_missing_boxart(&mut applications);
+	resolve_missing_boxart(&mut applications, &icons);
 
 	let mut catalog: Vec<CatalogEntry> = applications
 		.into_iter()
@@ -324,11 +331,10 @@ pub(crate) fn load_catalog(
 }
 
 /// Resolve missing boxart for applications by searching for icons matching the application title.
-pub fn resolve_missing_boxart(applications: &mut [ApplicationConfig]) {
-	let resolver = desktop::IconResolver::new(true);
+fn resolve_missing_boxart(applications: &mut [ApplicationConfig], icons: &IconIndex) {
 	for app in applications.iter_mut() {
 		if app.boxart.is_none() {
-			app.boxart = resolver.find_icon_by_name(&app.title.to_ascii_lowercase());
+			app.boxart = icons.find(&app.title.to_ascii_lowercase());
 		}
 	}
 }

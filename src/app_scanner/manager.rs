@@ -76,14 +76,17 @@ impl ApplicationManager {
 
 	/// Rescan if any scanner's source data changed since its last scan.
 	///
-	/// Scanning runs on a blocking thread, since it walks directories and resolves icons. When it
-	/// fails to run, the previous list stays in place.
+	/// Both the check and the scan run on a blocking thread, since they walk directories, and the
+	/// runtime's threads also send the stream. When one fails to run, the previous list stays in
+	/// place.
 	pub async fn refresh(&self) {
 		let mut scanners = self.inner.scanners.lock().await;
-		if !scanners.iter().any(ApplicationScanner::needs_reload) {
-			return;
+		let checked = scanners.clone();
+		match tokio::task::spawn_blocking(move || checked.iter().any(ApplicationScanner::can_change_catalog)).await {
+			Ok(true) => self.rescan(&mut scanners).await,
+			Ok(false) => {},
+			Err(e) => tracing::warn!("Failed to check for changed applications: {e}"),
 		}
-		self.rescan(&mut scanners).await;
 	}
 
 	/// Replace the configured applications, the scanners and the hidden titles, then scan again.
@@ -193,6 +196,7 @@ mod tests {
 
 	use super::*;
 	use crate::app_scanner::desktop::DesktopApplicationScannerConfig;
+	use crate::app_scanner::lutris::LutrisApplicationScannerConfig;
 
 	fn desktop_scanner(directory: PathBuf) -> ApplicationScannerConfig {
 		ApplicationScannerConfig::Desktop(DesktopApplicationScannerConfig {
@@ -240,6 +244,41 @@ mod tests {
 		fs::remove_file(tempdir.path().join("a.desktop")).unwrap();
 		manager.refresh().await;
 		assert_eq!(titles(&manager), ["Beta"]);
+	}
+
+	#[tokio::test]
+	async fn a_scanner_that_keeps_failing_does_not_scan_the_others_again() {
+		let tempdir = tempdir().unwrap();
+		write_desktop_entry(tempdir.path(), "a.desktop", "Alpha");
+		let database = tempdir.path().join("pga.db");
+		fs::write(&database, b"not a database").unwrap();
+		let lutris = ApplicationScannerConfig::Lutris(LutrisApplicationScannerConfig {
+			pga_db: database.clone(),
+			command: vec!["/usr/bin/lutris".to_string()],
+			pre_command: Vec::new(),
+			post_command: Vec::new(),
+			stdout: None,
+			stderr: None,
+			launch_timeout_secs: 2,
+			env: Default::default(),
+			profile: None,
+		});
+
+		let manager = ApplicationManager::new(Vec::new(), vec![desktop_scanner(tempdir.path().to_path_buf()), lutris]);
+		let scanned_at = manager.scanned_at();
+		manager.refresh().await;
+		assert_eq!(manager.scanned_at(), scanned_at);
+
+		// The others are still followed, and so is the one that failed.
+		sleep(Duration::from_millis(10));
+		write_desktop_entry(tempdir.path(), "b.desktop", "Beta");
+		manager.refresh().await;
+		assert_eq!(titles(&manager), ["Alpha", "Beta"]);
+
+		let scanned_at = manager.scanned_at();
+		fs::remove_file(&database).unwrap();
+		manager.refresh().await;
+		assert_ne!(manager.scanned_at(), scanned_at);
 	}
 
 	#[tokio::test]
