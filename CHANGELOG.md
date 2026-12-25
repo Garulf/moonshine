@@ -50,6 +50,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Show the computer in clients on networks that come up after Moonshine started.
 - Send every mouse button from a browser while another one is held, and release the keys that macOS keeps down after a Command shortcut.
 - Close a browser stream that is stopped while it starts.
+- Stop the session reliably with "Stop session" in a browser.
+- Keep a half-typed device name in the control panel when the list of devices changes.
+- Say what is wrong when `config.toml` cannot be read, also in `moonshine healthcheck`.
 - Keep comments and manual changes in `config.toml` when the control panel changes it, and let the keyboard layout be cleared.
 - Start scanned desktop applications in the folder of their entry, let a user's entry replace the system's, and find icons with dots in their name.
 - Find Lutris cover art next to a `pga_db` in another folder.
