@@ -222,9 +222,15 @@ mod tests {
 		}
 		let took = start.elapsed();
 		assert!(took >= Duration::from_millis(9), "{took:?}");
-		assert!(took < Duration::from_millis(30), "{took:?}");
+
+		// The upper limit is on the schedule, not on the time above: a busy machine wakes up late.
+		let now = Instant::now() + Duration::from_secs(1);
+		let last = (0..11).map(|_| pacer.reserve(group, 1440, now)).last().unwrap() - now;
+		assert!(last > Duration::from_micros(9_900), "{last:?}");
+		assert!(last <= Duration::from_millis(10), "{last:?}");
+
 		// After a pause a group leaves at once, and only that one.
-		let now = Instant::now() + Duration::from_millis(50);
+		let now = now + Duration::from_millis(50);
 		assert_eq!(pacer.reserve(group, 1440, now), now);
 		assert!(pacer.reserve(group, 1440, now) > now);
 	}
