@@ -426,6 +426,20 @@ impl InputHandler {
 
 	/// Let go of everything the client holds, as if the player put the controls down.
 	pub async fn release_all(&self) {
+		self.release_seat();
+		if self.gamepad_tx.send(GamepadMessage::ReleaseAll).await.is_err() {
+			tracing::warn!("Failed to release the gamepads: the input handler stopped.");
+		}
+	}
+
+	/// [`Self::release_all`] for a guest, which the control stream does not wait for.
+	pub fn release_guest(&self) {
+		self.release_seat();
+		self.release_gamepads();
+	}
+
+	/// Let go of the keys, the buttons, the fingers and the pen that the client holds.
+	fn release_seat(&self) {
 		let keys = std::mem::take(&mut *self.keys_down());
 		for code in keys {
 			self.compositor.send(SeatEvent::Key { code, pressed: false });
@@ -442,9 +456,6 @@ impl InputHandler {
 		}
 		if contacts.pen {
 			self.compositor.send(SeatEvent::PenLeave);
-		}
-		if self.gamepad_tx.send(GamepadMessage::ReleaseAll).await.is_err() {
-			tracing::warn!("Failed to release the gamepads: the input handler stopped.");
 		}
 	}
 

@@ -136,8 +136,8 @@ const PEER_TIMEOUT_MS: u32 = 30_000;
 /// ENet's retry limit (its default).
 const PEER_TIMEOUT_LIMIT: u32 = 32;
 
-/// Time without a packet from the owner's device after which its held input is released: a game must
-/// not run on with a pressed stick. Moonlight clients ping every 100 ms.
+/// Time without a packet from a client after which its held input is released: a game must not run
+/// on with a pressed stick. Moonlight clients ping every 100 ms.
 const CLIENT_SILENCE: Duration = Duration::from_secs(2);
 
 const ENCRYPTION_TAG_LENGTH: usize = 16;
@@ -636,7 +636,7 @@ async fn guest_message(guest: &mut ConnectedGuest, data: &[u8]) {
 	let Some(Ok(message)) = opened.as_deref().map(ControlMessage::from_bytes) else {
 		return;
 	};
-	guest.last_seen = Instant::now();
+	guest.held_input.packet_arrived(Instant::now());
 	let Some(ControlMessage::Extension { kind, body }) = guest.client.handle(message).await else {
 		return;
 	};
@@ -687,13 +687,13 @@ fn owner_connected(
 	owner.video.set_away(false);
 }
 
-/// Whether the owner's device may hold input, and since when it is silent.
-struct OwnerInput {
+/// Whether a client may hold input, and since when it is silent.
+struct HeldInput {
 	last_packet: Instant,
 	released: bool,
 }
 
-impl OwnerInput {
+impl HeldInput {
 	fn new(now: Instant) -> Self {
 		Self {
 			last_packet: now,
@@ -717,7 +717,15 @@ impl OwnerInput {
 		}
 	}
 
-	/// A device connected. Whoever streamed before it, a browser included, can have left input held.
+	/// The same for a guest, without waiting for its input handler.
+	fn release_guest(&mut self, input_handler: &InputHandler) {
+		if !std::mem::replace(&mut self.released, true) {
+			input_handler.release_guest();
+		}
+	}
+
+	/// The owner's device connected. Whoever streamed before it, a browser included, can have left
+	/// input held.
 	async fn connected(&mut self, input_handler: &InputHandler) {
 		input_handler.release_all().await;
 		*self = Self::new(Instant::now());
@@ -780,7 +788,7 @@ async fn run_control_loop(
 	// The guests' peers.
 	let mut guests = ConnectedGuests::new();
 	let mut network_failing = false;
-	let mut owner_input = OwnerInput::new(Instant::now());
+	let mut owner_input = HeldInput::new(Instant::now());
 
 	while !stop_session_manager.is_shutdown_triggered() {
 		// Stop when nobody streams any more, or the owner's device stayed away too long.
@@ -874,8 +882,14 @@ async fn run_control_loop(
 		network_failing = serviced.is_err();
 
 		// Only when no packet waits, so that a pause of this loop does not count as silence.
-		if !matches!(serviced, Ok(Some(_))) && owner.peer.is_some() && owner_input.is_silent(Instant::now()) {
-			owner_input.release(&owner.input).await;
+		if !matches!(serviced, Ok(Some(_))) {
+			let now = Instant::now();
+			if owner.peer.is_some() && owner_input.is_silent(now) {
+				owner_input.release(&owner.input).await;
+			}
+			for guest in guests.values_mut().filter(|guest| guest.held_input.is_silent(now)) {
+				guest.held_input.release_guest(&guest.client.input);
+			}
 		}
 
 		match serviced {
@@ -917,7 +931,7 @@ async fn run_control_loop(
 								ConnectedGuest {
 									link,
 									client,
-									last_seen: Instant::now(),
+									held_input: HeldInput::new(Instant::now()),
 								},
 							);
 						},
@@ -950,6 +964,7 @@ async fn run_control_loop(
 				} else {
 					for guest in guests.values_mut() {
 						if guest.client.direct_input(&data, now).await {
+							guest.held_input.packet_arrived(now);
 							break;
 						}
 					}
@@ -1064,6 +1079,7 @@ mod tests {
 		input: Arc<InputHandler>,
 		keys: watch::Sender<SessionKeyData>,
 		keepalive: KeepAlive,
+		guests: GuestLinks,
 		stop: ShutdownManager<SessionShutdownReason>,
 	}
 
@@ -1083,6 +1099,7 @@ mod tests {
 			let input = Arc::new(input.unwrap());
 			let (keys, keys_rx) = watch::channel(SessionKeyData::new(vec![0; 16], 0));
 			let keepalive = KeepAlive::new();
+			let guests = GuestLinks::default();
 			tokio::spawn(run_control_loop(
 				60,
 				0,
@@ -1103,7 +1120,7 @@ mod tests {
 				watch::channel(HdrModeState::new(false)).1,
 				keepalive.clone(),
 				Arc::new(AtomicBool::new(false)),
-				GuestLinks::default(),
+				guests.clone(),
 				Vec::new(),
 				None,
 				None,
@@ -1113,13 +1130,42 @@ mod tests {
 				input,
 				keys,
 				keepalive,
+				guests,
 				stop,
 			}
+		}
+
+		/// A guest that may use the keyboard, with its input handler.
+		async fn connect_guest(&self) -> (TestClient, Arc<InputHandler>) {
+			let keys = SessionKeyData::new(vec![1; 16], 1);
+			let stop = ShutdownManager::new();
+			let permissions = Arc::new(AtomicU32::new(Permissions::KEYBOARD));
+			let input = self.input.guest(1, stop.clone(), permissions, (1280, 720), None, false);
+			let input = Arc::new(input.unwrap());
+			self.guests.add(Arc::new(guests::GuestLink {
+				device_input: Permissions::KEYBOARD,
+				keys_rx: watch::channel(keys.clone()).1,
+				video: VideoStreamHandle::for_tests(),
+				audio_start: StartSignal::new(),
+				stop,
+				id: 1,
+				name: "guest".to_string(),
+				input: input.clone(),
+				media: guests::GuestMedia::Full,
+				microphone: None,
+				fingerprint: "guest".to_string(),
+				second_screen: false,
+			}));
+			(Self::connect_with(self.address, keys).await, input)
 		}
 
 		/// The owner's device, connected through `address`.
 		async fn connect(&self, address: SocketAddr) -> TestClient {
 			let keys = self.keys.borrow().clone();
+			Self::connect_with(address, keys).await
+		}
+
+		async fn connect_with(address: SocketAddr, keys: SessionKeyData) -> TestClient {
 			let mut host = new_host();
 			let peer = host.connect(address, 1, keys.ids.connect_data).unwrap();
 			let mut client = TestClient {
@@ -1307,10 +1353,26 @@ mod tests {
 		assert!(stream.input.holds_a_key(), "the client can go on after its silence");
 	}
 
+	#[tokio::test]
+	async fn a_silent_guest_loses_held_input() {
+		let stream = TestStream::start();
+		let (mut guest, input) = stream.connect_guest().await;
+		guest.send(&KEY_DOWN);
+		guest.wait_for("the key", |_| input.holds_a_key()).await;
+
+		// ENet still answers for the guest, so the connection stays.
+		let pressed = Instant::now();
+		guest.wait_for("the release", |_| !input.holds_a_key()).await;
+		assert!(pressed.elapsed() >= CLIENT_SILENCE - Duration::from_millis(100));
+
+		guest.send(&KEY_DOWN);
+		guest.wait_for("the key again", |_| input.holds_a_key()).await;
+	}
+
 	#[test]
 	fn silence_counts_from_the_last_packet() {
 		let start = Instant::now();
-		let mut client = OwnerInput::new(start);
+		let mut client = HeldInput::new(start);
 		client.packet_arrived(start + CLIENT_SILENCE);
 		assert!(!client.is_silent(start + CLIENT_SILENCE * 2 - Duration::from_millis(1)));
 		assert!(client.is_silent(start + CLIENT_SILENCE * 2));

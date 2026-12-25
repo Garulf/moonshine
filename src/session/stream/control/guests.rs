@@ -10,11 +10,12 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_shutdown::ShutdownManager;
 use serde::{Deserialize, Serialize};
 
+use super::HeldInput;
 use super::client::Client;
 use super::input::InputHandler;
 use crate::clients::Permissions;
@@ -228,8 +229,8 @@ impl GuestLinks {
 pub(crate) struct ConnectedGuest {
 	pub link: Arc<GuestLink>,
 	pub client: Client,
-	/// When the guest was heard from last.
-	pub last_seen: Instant,
+	/// When the guest was heard from last, and whether it may hold input.
+	pub(super) held_input: HeldInput,
 }
 
 /// The connected guests, by their ENet peer.
@@ -239,7 +240,9 @@ pub(crate) type ConnectedGuests = HashMap<tokio_enet::PeerId, ConnectedGuest>;
 pub(crate) fn silent(guests: &ConnectedGuests, timeout: Duration) -> Vec<tokio_enet::PeerId> {
 	guests
 		.iter()
-		.filter(|(_, guest)| guest.last_seen.elapsed() > timeout || guest.link.stop.is_shutdown_triggered())
+		.filter(|(_, guest)| {
+			guest.held_input.last_packet.elapsed() > timeout || guest.link.stop.is_shutdown_triggered()
+		})
 		.map(|(peer, _)| *peer)
 		.collect()
 }
