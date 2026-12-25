@@ -140,6 +140,10 @@ const PEER_TIMEOUT_LIMIT: u32 = 32;
 /// on with a pressed stick. Moonlight clients ping every 100 ms.
 const CLIENT_SILENCE: Duration = Duration::from_secs(2);
 
+/// Time without a packet from a client after which its gamepads are unplugged, so that a game that
+/// pauses without its controller does. ENet can take [`PEER_TIMEOUT_MS`] to notice a lost client.
+const CLIENT_GONE: Duration = Duration::from_secs(5);
+
 const ENCRYPTION_TAG_LENGTH: usize = 16;
 // Sequence number + tag + control message id.
 const MINIMUM_ENCRYPTED_LENGTH: usize = 4 + ENCRYPTION_TAG_LENGTH + 4;
@@ -691,6 +695,7 @@ fn owner_connected(
 struct HeldInput {
 	last_packet: Instant,
 	released: bool,
+	unplugged: bool,
 }
 
 impl HeldInput {
@@ -698,12 +703,14 @@ impl HeldInput {
 		Self {
 			last_packet: now,
 			released: true,
+			unplugged: true,
 		}
 	}
 
 	fn packet_arrived(&mut self, now: Instant) {
 		self.last_packet = now;
 		self.released = false;
+		self.unplugged = false;
 	}
 
 	fn is_silent(&self, now: Instant) -> bool {
@@ -717,15 +724,34 @@ impl HeldInput {
 		}
 	}
 
+	/// Whether the gamepads have to be unplugged now, which happens once in each silence.
+	fn must_unplug(&mut self, now: Instant) -> bool {
+		let gone = now.saturating_duration_since(self.last_packet) >= CLIENT_GONE;
+		gone && !std::mem::replace(&mut self.unplugged, true)
+	}
+
+	/// Release what a silent device holds, and unplug the gamepads of one that is gone.
+	async fn check_silence(&mut self, now: Instant, input_handler: &InputHandler) {
+		if self.is_silent(now) {
+			self.release(input_handler).await;
+		}
+		if self.must_unplug(now) {
+			input_handler.client_left().await;
+		}
+	}
+
 	/// The same for a guest, without waiting for its input handler.
-	fn release_guest(&mut self, input_handler: &InputHandler) {
-		if !std::mem::replace(&mut self.released, true) {
+	fn check_guest_silence(&mut self, now: Instant, input_handler: &InputHandler) {
+		if self.is_silent(now) && !std::mem::replace(&mut self.released, true) {
 			input_handler.release_guest();
+		}
+		if self.must_unplug(now) {
+			input_handler.unplug_guest();
 		}
 	}
 
 	/// The owner's device connected. Whoever streamed before it, a browser included, can have left
-	/// input held.
+	/// input held and gamepads plugged in.
 	async fn connected(&mut self, input_handler: &InputHandler) {
 		input_handler.client_connected().await;
 		*self = Self::new(Instant::now());
@@ -884,11 +910,11 @@ async fn run_control_loop(
 		// Only when no packet waits, so that a pause of this loop does not count as silence.
 		if !matches!(serviced, Ok(Some(_))) {
 			let now = Instant::now();
-			if owner.peer.is_some() && owner_input.is_silent(now) {
-				owner_input.release(&owner.input).await;
+			if owner.peer.is_some() {
+				owner_input.check_silence(now, &owner.input).await;
 			}
-			for guest in guests.values_mut().filter(|guest| guest.held_input.is_silent(now)) {
-				guest.held_input.release_guest(&guest.client.input);
+			for guest in guests.values_mut() {
+				guest.held_input.check_guest_silence(now, &guest.client.input);
 			}
 		}
 
@@ -952,7 +978,7 @@ async fn run_control_loop(
 					owner.peer = None;
 					guest_links.set_owner_connected(false);
 					video_handle.set_away(true);
-					owner_input.release(&owner.input).await;
+					owner.input.client_left().await;
 					features.left();
 					owner.stream.reset();
 				}
@@ -1070,12 +1096,14 @@ mod tests {
 
 	use tokio_enet::Packet;
 
+	use super::input::virtual_pad::fake_kernel;
 	use super::*;
 	use crate::clients::Permissions;
 
 	/// A running control loop and what the session keeps of it.
 	struct TestStream {
 		address: SocketAddr,
+		device_tag: String,
 		input: Arc<InputHandler>,
 		keys: watch::Sender<SessionKeyData>,
 		keepalive: KeepAlive,
@@ -1085,6 +1113,12 @@ mod tests {
 
 	impl TestStream {
 		fn start() -> Self {
+			Self::start_with(Vec::new())
+		}
+
+		fn start_with(prepared: Vec<crate::extensions::PreparedController>) -> Self {
+			static STREAMS: AtomicU32 = AtomicU32::new(0);
+			let device_tag = format!("test{}/", STREAMS.fetch_add(1, Ordering::Relaxed));
 			let stop = ShutdownManager::new();
 			let host = new_host();
 			let address = host.local_addr().unwrap();
@@ -1092,9 +1126,9 @@ mod tests {
 				CompositorInput::new(1920, 1080),
 				stop.clone(),
 				GamepadConfig::default(),
-				"test".to_string(),
+				device_tag.clone(),
 				Arc::new(AtomicU32::new(Permissions::SESSION)),
-				Vec::new(),
+				prepared,
 			);
 			let input = Arc::new(input.unwrap());
 			let (keys, keys_rx) = watch::channel(SessionKeyData::new(vec![0; 16], 0));
@@ -1127,6 +1161,7 @@ mod tests {
 			));
 			Self {
 				address,
+				device_tag,
 				input,
 				keys,
 				keepalive,
@@ -1135,15 +1170,21 @@ mod tests {
 			}
 		}
 
-		/// A guest that may use the keyboard, with its input handler.
+		/// The names of the session's pads that are plugged in.
+		fn pads(&self) -> Vec<String> {
+			fake_kernel::plugged(&self.device_tag)
+		}
+
+		/// A guest that may use the keyboard and controllers, with its input handler.
 		async fn connect_guest(&self) -> (TestClient, Arc<InputHandler>) {
 			let keys = SessionKeyData::new(vec![1; 16], 1);
 			let stop = ShutdownManager::new();
-			let permissions = Arc::new(AtomicU32::new(Permissions::KEYBOARD));
+			let device_input = Permissions::KEYBOARD | Permissions::CONTROLLER;
+			let permissions = Arc::new(AtomicU32::new(device_input));
 			let input = self.input.guest(1, stop.clone(), permissions, (1280, 720), None, false);
 			let input = Arc::new(input.unwrap());
 			self.guests.add(Arc::new(guests::GuestLink {
-				device_input: Permissions::KEYBOARD,
+				device_input,
 				keys_rx: watch::channel(keys.clone()).1,
 				video: VideoStreamHandle::for_tests(),
 				audio_start: StartSignal::new(),
@@ -1367,6 +1408,108 @@ mod tests {
 
 		guest.send(&KEY_DOWN);
 		guest.wait_for("the key again", |_| input.holds_a_key()).await;
+	}
+
+	/// An input message with an event of `kind`.
+	fn input_message(kind: u32, payload: &[u8]) -> Vec<u8> {
+		let event_length = 4 + payload.len();
+		let mut message = vec![0x06, 0x02];
+		message.extend((4 + event_length as u16).to_le_bytes());
+		message.extend((event_length as u32).to_be_bytes());
+		message.extend(kind.to_le_bytes());
+		message.extend(payload);
+		message
+	}
+
+	/// Controller 0 arrives: a PlayStation controller without extras.
+	fn controller_arrival() -> Vec<u8> {
+		input_message(0x5500_0004, &[0, 0x02, 0, 0, 0, 0, 0, 0])
+	}
+
+	/// The player presses A on controller 0, the only one.
+	fn controller_press() -> Vec<u8> {
+		let mut payload = [0; 26];
+		payload[4] = 1;
+		payload[9] = 0x10;
+		input_message(0x0c, &payload)
+	}
+
+	const DUALSENSE: &str = "Moonshine PS5 controller";
+
+	fn is_one_dualsense(pads: &[String]) -> bool {
+		matches!(pads, [name] if name.starts_with(DUALSENSE))
+	}
+
+	#[tokio::test]
+	async fn a_disconnect_unplugs_the_controllers() {
+		let stream = TestStream::start();
+		let mut client = stream.connect(stream.address).await;
+		client.send(&controller_arrival());
+		client.wait_for("the pad", |_| is_one_dualsense(&stream.pads())).await;
+
+		let left = Instant::now();
+		client.host.peer_mut(client.peer).unwrap().disconnect(0);
+		client.wait_for("the unplugging", |_| stream.pads().is_empty()).await;
+		assert!(left.elapsed() < CLIENT_SILENCE, "only the silence unplugged it");
+	}
+
+	#[tokio::test]
+	async fn a_new_connection_unplugs_the_controllers_of_the_last_one() {
+		let stream = TestStream::start();
+		let mut client = stream.connect(stream.address).await;
+		client.send(&controller_arrival());
+		client.wait_for("the pad", |_| is_one_dualsense(&stream.pads())).await;
+
+		let mut client = stream.connect(stream.address).await;
+		client.wait_for("the unplugging", |_| stream.pads().is_empty()).await;
+		client.send(&controller_arrival());
+		client
+			.wait_for("the new pad", |_| is_one_dualsense(&stream.pads()))
+			.await;
+	}
+
+	/// The game starts with the pads of the launch, before the client connects.
+	#[tokio::test]
+	async fn the_first_connection_keeps_the_pads_prepared_at_launch() {
+		let controller = crate::extensions::PreparedController {
+			index: 0,
+			kind: 2,
+			capabilities: 0,
+			buttons: 0,
+		};
+		let stream = TestStream::start_with(vec![controller]);
+		let mut client = stream.connect(stream.address).await;
+		client.wait_for("the pad", |_| is_one_dualsense(&stream.pads())).await;
+		stream.ping(&mut client).await;
+		client.send(&controller_press());
+		stream.ping(&mut client).await;
+		assert!(is_one_dualsense(&stream.pads()));
+	}
+
+	/// ENet answers for a client that hangs, and notices a lost network only after 30 seconds.
+	#[tokio::test]
+	async fn a_silent_client_loses_its_controllers_until_it_returns() {
+		let stream = TestStream::start();
+		let mut client = stream.connect(stream.address).await;
+		client.send(&controller_arrival());
+		client.wait_for("the pad", |_| is_one_dualsense(&stream.pads())).await;
+
+		client.wait_for("the unplugging", |_| stream.pads().is_empty()).await;
+		assert!(stream.keepalive.elapsed() >= CLIENT_GONE - Duration::from_millis(100));
+
+		client.send(&controller_press());
+		client
+			.wait_for("the same pad", |_| is_one_dualsense(&stream.pads()))
+			.await;
+	}
+
+	#[tokio::test]
+	async fn a_silent_guest_loses_its_controllers() {
+		let stream = TestStream::start();
+		let (mut guest, _input) = stream.connect_guest().await;
+		guest.send(&controller_arrival());
+		guest.wait_for("the pad", |_| is_one_dualsense(&stream.pads())).await;
+		guest.wait_for("the unplugging", |_| stream.pads().is_empty()).await;
 	}
 
 	#[test]

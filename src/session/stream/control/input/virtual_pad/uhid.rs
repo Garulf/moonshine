@@ -7,8 +7,6 @@
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
-use rustix::fs::{Mode, OFlags};
-
 /// The size of `struct uhid_event`: the event type and the union, whose largest member is
 /// `uhid_create2_req`. The union is padded to 8 bytes (the legacy request holds a pointer).
 pub(super) const EVENT_SIZE: usize = 4 + CREATE2_SIZE.next_multiple_of(8);
@@ -75,13 +73,19 @@ pub(super) enum Event {
 }
 
 /// Open `/dev/uhid`. Each open file is one device.
+#[cfg(not(test))]
 pub(super) fn open() -> std::io::Result<OwnedFd> {
+	use rustix::fs::{Mode, OFlags};
+
 	Ok(rustix::fs::open(
 		"/dev/uhid",
 		OFlags::RDWR | OFlags::CLOEXEC | OFlags::NONBLOCK,
 		Mode::empty(),
 	)?)
 }
+
+#[cfg(test)]
+pub(super) use fake_kernel::open;
 
 /// Write one event. The kernel takes an event in one `write`.
 pub(super) fn write(fd: &OwnedFd, event: &[u8]) -> std::io::Result<()> {
@@ -261,6 +265,62 @@ fn node_name(path: &Path, prefix: &str) -> Option<String> {
 		"hidraw" => format!("/dev/{name}"),
 		_ => format!("/dev/input/{name}"),
 	})
+}
+
+/// The other end of `/dev/uhid`, for tests: it only knows which devices are plugged in.
+#[cfg(test)]
+pub(crate) mod fake_kernel {
+	use std::collections::BTreeMap;
+	use std::os::fd::OwnedFd;
+	use std::os::unix::net::UnixDatagram;
+	use std::sync::{Mutex, MutexGuard, PoisonError};
+
+	use super::{CREATE2, DESTROY, EVENT_SIZE};
+
+	/// The name of each plugged in device, by its `phys`.
+	static PLUGGED: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+	fn devices() -> MutexGuard<'static, BTreeMap<String, String>> {
+		PLUGGED.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+
+	/// The names of the plugged in devices whose `phys` starts with `tag`.
+	pub(crate) fn plugged(tag: &str) -> Vec<String> {
+		(devices().iter())
+			.filter(|(phys, _)| phys.starts_with(tag))
+			.map(|(_, name)| name.clone())
+			.collect()
+	}
+
+	pub(crate) fn open() -> std::io::Result<OwnedFd> {
+		let (device, kernel) = UnixDatagram::pair()?;
+		device.set_nonblocking(true)?;
+		std::thread::spawn(move || follow(&kernel));
+		Ok(device.into())
+	}
+
+	fn follow(kernel: &UnixDatagram) {
+		let mut event = vec![0; EVENT_SIZE];
+		let mut plugged_phys = None;
+		while kernel.recv(&mut event).is_ok_and(|length| length > 0) {
+			let kind = u32::from_ne_bytes([event[0], event[1], event[2], event[3]]);
+			if kind == CREATE2 {
+				let phys = text(&event[132..196]);
+				devices().insert(phys.clone(), text(&event[4..132]));
+				plugged_phys = Some(phys);
+			} else if kind == DESTROY {
+				break;
+			}
+		}
+		if let Some(phys) = plugged_phys {
+			devices().remove(&phys);
+		}
+	}
+
+	fn text(field: &[u8]) -> String {
+		let bytes: Vec<u8> = field.iter().copied().take_while(|&byte| byte != 0).collect();
+		String::from_utf8(bytes).unwrap()
+	}
 }
 
 #[cfg(test)]

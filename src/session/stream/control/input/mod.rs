@@ -170,13 +170,28 @@ impl InputEvent {
 			},
 		}
 	}
+
+	/// The index of the controller that the client has, by this event.
+	fn controller(&self) -> Option<usize> {
+		match self {
+			Self::GamepadInfo(event) => Some(usize::from(event.index)),
+			Self::GamepadTouch(event) => Some(usize::from(event.index)),
+			Self::GamepadMotion(event) => Some(usize::from(event.index)),
+			Self::GamepadBattery(event) => Some(usize::from(event.index)),
+			Self::GamepadUpdate(event) => Some(usize::from(event.index)).filter(|&index| event.is_active(index)),
+			_ => None,
+		}
+	}
 }
 
 enum GamepadMessage {
 	Event(InputEvent, mpsc::Sender<FeedbackCommand>),
 	/// Let go of everything held on the gamepads. They stay plugged in.
 	ReleaseAll,
-	/// A client connected: the controllers that an earlier one identified are not its own.
+	/// The client is gone: unplug its gamepads, so that the game can pause. A client that was only
+	/// silent gets them back with its next input.
+	UnplugAll,
+	/// A client connected: the controllers of an earlier one are not its own.
 	NewClient,
 }
 
@@ -460,7 +475,14 @@ impl InputHandler {
 		}
 	}
 
-	/// The owner's device connected. Let go of what whoever streamed before it left held.
+	/// The client is gone. Let go of what it holds, and unplug its gamepads.
+	pub async fn client_left(&self) {
+		self.release_all().await;
+		let _ = self.gamepad_tx.send(GamepadMessage::UnplugAll).await;
+	}
+
+	/// The owner's device connected. Let go of what whoever streamed before it left held, and unplug
+	/// its gamepads.
 	pub async fn client_connected(&self) {
 		self.release_all().await;
 		let _ = self.gamepad_tx.send(GamepadMessage::NewClient).await;
@@ -469,7 +491,12 @@ impl InputHandler {
 	/// [`Self::release_all`] for a guest, which the control stream does not wait for.
 	pub fn release_guest(&self) {
 		self.release_seat();
-		self.release_gamepads();
+		self.tell_gamepads(GamepadMessage::ReleaseAll);
+	}
+
+	/// Unplug a guest's gamepads, without waiting for their handler.
+	pub fn unplug_guest(&self) {
+		self.tell_gamepads(GamepadMessage::UnplugAll);
 	}
 
 	/// Let go of the keys, the buttons, the fingers and the pen that the client holds.
@@ -493,13 +520,12 @@ impl InputHandler {
 		}
 	}
 
-	/// Let go of everything held on the gamepads, without waiting for their handler: it can be busy
-	/// making a pad.
-	fn release_gamepads(&self) {
-		if let Err(mpsc::error::TrySendError::Full(release)) = self.gamepad_tx.try_send(GamepadMessage::ReleaseAll) {
+	/// Send a message to the gamepads' handler without waiting for it: it can be busy making a pad.
+	fn tell_gamepads(&self, message: GamepadMessage) {
+		if let Err(mpsc::error::TrySendError::Full(message)) = self.gamepad_tx.try_send(message) {
 			let gamepad_tx = self.gamepad_tx.clone();
 			tokio::spawn(async move {
-				let _ = gamepad_tx.send(release).await;
+				let _ = gamepad_tx.send(message).await;
 			});
 		}
 	}
@@ -520,7 +546,7 @@ impl InputHandler {
 			self.leave();
 		}
 		if taken & Permissions::CONTROLLER != 0 {
-			self.release_gamepads();
+			self.tell_gamepads(GamepadMessage::ReleaseAll);
 		}
 	}
 
@@ -814,8 +840,8 @@ struct GamepadSlot {
 	/// back to the client.
 	feedback_tx: mpsc::Sender<FeedbackCommand>,
 
-	/// Gamepad index assigned by the client (0-15).
-	index: u8,
+	/// The client's controller, whose index is 0-15.
+	info: GamepadInfo,
 
 	/// Wakes the timer task when a new hold-to-Home deadline is set.
 	timer_wake: Arc<Notify>,
@@ -915,7 +941,7 @@ impl GamepadSlot {
 			profile: config.profile_for(info),
 			remap: HoldToHome::new(config),
 			feedback_tx,
-			index: info.index,
+			info: *info,
 			timer_wake,
 			home_rumble_intensity: config.home_button.rumble_intensity,
 			home_rumble_duration: Duration::from_millis(config.home_button.rumble_duration_ms),
@@ -928,7 +954,7 @@ impl GamepadSlot {
 	fn take(&mut self, feedback_tx: &mpsc::Sender<FeedbackCommand>) {
 		if let Some(prepared) = self.prepared.take() {
 			tracing::info!(
-				index = self.index,
+				index = self.info.index,
 				"The client's controller takes the pad prepared at launch."
 			);
 			prepared.client.send_replace(Some(feedback_tx.clone()));
@@ -1001,11 +1027,25 @@ impl GamepadSlot {
 	fn send_rumble(&self, low_frequency: u16, high_frequency: u16) {
 		let _ = self.feedback_tx.try_send(FeedbackCommand::Rumble(
 			crate::session::stream::control::feedback::RumbleCommand {
-				id: self.index as u16,
+				id: u16::from(self.info.index),
 				low_frequency,
 				high_frequency,
 			},
 		));
+	}
+}
+
+/// Unplug the client's gamepads and note them in `unplugged`. One that was prepared at launch stays:
+/// it still waits for its client.
+fn unplug(gamepads: &mut [Option<GamepadSlot>; 16], unplugged: &mut [Option<GamepadInfo>; 16]) {
+	for (place, unplugged) in gamepads.iter_mut().zip(unplugged) {
+		if let Some(slot) = place.take_if(|slot| slot.prepared.is_none()) {
+			tracing::info!(
+				index = slot.info.index,
+				"Unplugging the gamepad of a client that is gone."
+			);
+			*unplugged = Some(slot.info);
+		}
 	}
 }
 
@@ -1024,6 +1064,8 @@ async fn run_gamepad_handler(
 	let gamepads = Arc::new(Mutex::new([const { None }; 16]));
 	// The identity a client sent for each controller, for its next arrival.
 	let mut identities: [Option<ControllerIdentity>; 16] = [None; 16];
+	// The gamepads that the client lost while it was silent.
+	let mut unplugged: [Option<GamepadInfo>; 16] = [None; 16];
 	let timer_wake = Arc::new(Notify::new());
 
 	// Spawn a timer task that advances gamepads with pending deadlines.
@@ -1066,11 +1108,39 @@ async fn run_gamepad_handler(
 					.for_each(GamepadSlot::release);
 				continue;
 			},
+			GamepadMessage::UnplugAll => {
+				unplug(&mut *gamepads.lock().await, &mut unplugged);
+				continue;
+			},
 			GamepadMessage::NewClient => {
+				unplug(&mut *gamepads.lock().await, &mut unplugged);
+				unplugged = [None; 16];
 				identities = [None; 16];
 				continue;
 			},
 		};
+
+		let returning = (command.controller())
+			.and_then(|index| unplugged.get_mut(index))
+			.and_then(Option::take);
+		// An arrival makes its own pad.
+		if let Some(info) = returning
+			&& !matches!(command, InputEvent::GamepadInfo(_))
+		{
+			tracing::info!(index = info.index, "The client is back; plugging in its gamepad again.");
+			let slot = GamepadSlot::new(
+				&info,
+				feedback_tx.clone(),
+				&gamepad_config,
+				timer_wake.clone(),
+				&device_tag,
+				pad_base,
+			)
+			.await;
+			trouble.no_pad.store(slot.is_err(), Ordering::Relaxed);
+			gamepads.lock().await[usize::from(info.index)] = slot.ok();
+		}
+
 		match command {
 			InputEvent::ControllerIdentity(identity) => {
 				tracing::debug!("Controller identity: {identity:?}");
@@ -1107,6 +1177,7 @@ async fn run_gamepad_handler(
 						// Does nothing for a pad that was not prepared at launch.
 						slot.take(&feedback_tx);
 						slot.gamepad.set_capabilities(&gamepad);
+						slot.info = gamepad;
 					}
 					arrival
 				};
@@ -1210,7 +1281,7 @@ async fn run_gamepad_handler(
 				// preceding GamepadInfo. Auto-create a default gamepad in that case.
 				let needs_create = {
 					let gamepads = gamepads.lock().await;
-					gamepads[idx].is_none() && gamepad_update.active_gamepad_mask & (1 << gamepad_update.index) != 0
+					gamepads[idx].is_none() && gamepad_update.is_active(idx)
 				};
 
 				if needs_create {
@@ -1252,9 +1323,12 @@ async fn run_gamepad_handler(
 				// Disconnect gamepads that are no longer active. The remap state is
 				// owned by the GamepadSlot, so dropping it resets the hold-to-Home state.
 				for (i, slot) in gamepads.iter_mut().enumerate() {
-					if slot.is_some() && gamepad_update.active_gamepad_mask & (1 << i) == 0 {
+					if gamepad_update.is_active(i) {
+						continue;
+					}
+					unplugged[i] = None;
+					if slot.take().is_some() {
 						tracing::debug!("Gamepad {} disconnected.", i);
-						*slot = None;
 					}
 				}
 			},

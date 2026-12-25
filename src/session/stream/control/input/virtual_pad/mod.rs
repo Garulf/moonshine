@@ -21,6 +21,9 @@ mod switch_pro;
 mod uhid;
 mod xbox_one;
 
+#[cfg(test)]
+pub(crate) use uhid::fake_kernel;
+
 /// Moonlight's button flags (`*_FLAG` in `Limelight.h`).
 pub(crate) mod buttons {
 	pub const UP: u32 = 0x0001;

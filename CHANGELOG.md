@@ -56,6 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Keep comments and manual changes in `config.toml` when the control panel changes it, and let the keyboard layout be cleared.
 - Start scanned desktop applications in the folder of their entry, let a user's entry replace the system's, and find icons with dots in their name.
 - Find Lutris cover art next to a `pga_db` in another folder.
+- Unplug a client's controllers when it disconnects, or when nothing came from it for 5 seconds, so that games can pause. They stayed plugged in until the session ended.
 
 ## [v0.23.0] - 24-12-2026
 

@@ -102,7 +102,7 @@ impl GamepadConfig {
 	}
 }
 
-#[derive(Debug, FromRepr)]
+#[derive(Clone, Copy, Debug, FromRepr)]
 #[repr(u8)]
 pub(crate) enum GamepadKind {
 	Unknown = 0x00,
@@ -150,7 +150,7 @@ enum GamepadCapability {
 	SteamSettings = 0x2000,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct GamepadInfo {
 	pub index: u8,
 	kind: GamepadKind,
@@ -385,6 +385,11 @@ impl GamepadUpdate {
 				i16::from_le_bytes(buffer[18..20].try_into().unwrap()),
 			),
 		})
+	}
+
+	/// Whether the client has controller `index`.
+	pub fn is_active(&self, index: usize) -> bool {
+		index < 16 && self.active_gamepad_mask & (1 << index) != 0
 	}
 
 	pub fn button_flags(&self) -> u32 {

@@ -347,6 +347,7 @@ async fn run_browser_client(
 	let mut copies = compositor.copies();
 	let mut cursor_updates = compositor.cursor_updates();
 	let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
+	controls.input.client_connected().await;
 	let microphone = controls.audio.microphone().cloned();
 	let mut microphone_wanted = microphone.as_ref().map(|microphone| {
 		// The browser learns the current state at once: an application can record already.
@@ -448,8 +449,7 @@ async fn run_browser_client(
 	// `stream_timeout` without one.
 	if attachment.load(Ordering::Relaxed) == generation {
 		tracing::info!("The browser detached from the session.");
-		// A lost connection can leave keys, buttons and sticks held.
-		controls.input.release_all().await;
+		controls.input.client_left().await;
 		controls.audio.set_sink(AudioSink::GameStream);
 		controls.video.set_sink(VideoSink::GameStream);
 	}
