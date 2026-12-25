@@ -516,8 +516,10 @@ class Player {
       if (!quiet) this.hint(`Full screen failed: ${e.message}`);
       return;
     }
+    if (this.closed) return;
     // Chromium: capture system keys (Alt+Tab, Escape) while in full screen.
     await navigator.keyboard?.lock?.().catch(() => {});
+    if (this.closed) return;
     // Browsers lock the orientation only in full screen, and only on devices that rotate.
     const wide = (this.params?.width ?? this.options.width ?? 16) >= (this.params?.height ?? this.options.height ?? 9);
     if (!isTouchDevice() || !wide) return;
@@ -554,6 +556,7 @@ class Player {
     const chosen = list => this.options.codec ? list.filter(c => c === this.options.codec) : list.filter(c => c !== "pyrowave");
     const codecs = chosen(await decodableCodecs());
     const codecs10 = chosen(await decodableCodecs(true));
+    if (this.closed) return;
     if (!codecs.length) {
       return this.fail(this.options.codec
         ? `This browser cannot decode ${CODEC_NAMES[this.options.codec]}. Select another codec in the advanced options.`
@@ -568,6 +571,7 @@ class Player {
     } catch (e) {
       return this.fail(`Moonshine refused the stream: ${e.message}`);
     }
+    if (this.closed) return;
 
     const options = {};
     if (token.certificate_hash) {
@@ -590,6 +594,7 @@ class Player {
     this.transport.closed.then(() => this.close("The connection closed.")).catch(() => this.close("The connection was lost."));
 
     const control = await this.transport.createBidirectionalStream();
+    if (this.closed) return;
     this.writer = control.writable.getWriter();
     this.readControl(control.readable.getReader());
 
@@ -622,6 +627,7 @@ class Player {
       } catch (e) {
         return this.fail(`PyroWave cannot run here: ${e.message}`);
       }
+      if (this.closed) return this.renderer.close();
       // Every PyroWave frame stands alone: a lost frame needs no recovery frame, the next frame
       // replaces it. A key frame request makes the server send its last frame again.
       this.invalidation = false;
@@ -631,6 +637,7 @@ class Player {
     this.root.querySelector(".stream-title").textContent =
       `${this.options.title || "Stream"} · ${params.width}×${params.height} @ ${params.fps} · ${CODEC_NAMES[params.codec] ?? params.codec.toUpperCase()}`;
     await this.setupAudio(params).catch(e => this.hint(`No audio: ${e.message}`));
+    if (this.closed) return;
     this.bindInput();
     this.control = new ExtensionControl(this, CLIENT.control);
     this.keepAwake();
@@ -669,7 +676,7 @@ class Player {
     try {
       for (;;) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done || this.closed) break;
         const joined = new Uint8Array(pending.length + value.length);
         joined.set(pending); joined.set(value, pending.length);
         pending = joined;
@@ -702,7 +709,7 @@ class Player {
     try {
       for (;;) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done || this.closed) break;
         // For tests: drop a share of the video datagrams, as a bad network would.
         if (value[0] === DATAGRAM.video && this.options.testLoss && Math.random() < this.options.testLoss) continue;
         if (value[0] === DATAGRAM.video) this.onVideoChunk(value);
@@ -916,6 +923,7 @@ class Player {
     if (!this.audioContext) throw new Error("this browser cannot play audio here");
     if (typeof AudioDecoder === "undefined") throw new Error("this browser has no WebCodecs audio decoder");
     await this.audioContext.audioWorklet.addModule("/stream-audio.js");
+    if (this.closed) return;
     const destination = this.audioContext.destination;
     // WebAudio down-mixes 5.1 (and stereo) to fewer channels, but drops what it cannot place of
     // 7.1 (tested in Chromium and Firefox). So 7.1 on a smaller device is folded into 5.1 here:
@@ -951,7 +959,9 @@ class Player {
     });
     const config = { codec: "opus", sampleRate: params.audio_sample_rate, numberOfChannels: params.audio_channels };
     if (params.audio_channels > 2) config.description = opusHead(params);
-    if (!(await AudioDecoder.isConfigSupported(config)).supported) {
+    const { supported } = await AudioDecoder.isConfigSupported(config);
+    if (this.closed) return;
+    if (!supported) {
       throw new Error(`this browser cannot decode ${params.audio_channels}-channel audio`);
     }
     this.audioDecoder.configure(config);
