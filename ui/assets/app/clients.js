@@ -90,8 +90,26 @@ export function renderPair() {
   const first = $(".pin input", el); if (first && document.activeElement === document.body) first.focus();
 }
 
+// What the user types in a row, to keep it when the list renders again.
+const FIELDS = ["[data-rename] input", "[data-steam] input"];
+function typedValues() {
+  return $$("#client-list .row").flatMap(row => FIELDS.map(field => {
+    const input = $(field, row);
+    if (!input || (input.value === input.defaultValue && input !== document.activeElement)) return null;
+    return { fp: row.dataset.fp, field, value: input.value, focus: input === document.activeElement, selection: [input.selectionStart, input.selectionEnd] };
+  })).filter(Boolean);
+}
+function restoreTyped(typed) {
+  for (const { fp, field, value, focus, selection } of typed) {
+    const input = $(`#client-list [data-fp="${fp}"] ${field}`);
+    if (!input) continue;
+    input.value = value;
+    if (focus) { input.focus(); input.setSelectionRange(...selection); }
+  }
+}
+
 export function renderClients() {
-  const list = snap.devices;
+  const list = snap.devices, typed = typedValues();
   $("#client-count").textContent = list.length + (list.length === 1 ? " device" : " devices");
   $("#client-list").innerHTML = list.length ? list.map(c => `
     <div class="row" data-fp="${esc(c.fingerprint)}">
@@ -125,4 +143,5 @@ export function renderClients() {
     if (b("[data-keep]")) b("[data-keep]").onclick = () => { confirming.delete(fp); renderClients(); };
     if (b("[data-yes]")) b("[data-yes]").onclick = async () => { confirming.delete(fp); await act("unpair_device", { fingerprint: fp }); };
   });
+  restoreTyped(typed);
 }
