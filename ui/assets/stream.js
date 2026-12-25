@@ -29,6 +29,8 @@ const KEY_FRAME_RETRY_MS = 250;
 const RECOVERY_TIMEOUT_MS = 250;
 // A decoder error this soon after a recovery frame means that the decoder cannot use them.
 const RECOVERY_ERROR_MS = 1000;
+// How long the last messages get to leave before the connection closes.
+const CLOSE_WAIT_MS = 200;
 // The audio buffer target.
 const AUDIO_TARGET_S = 0.03;
 // The microphone: Opus packets of 10 ms, with in-band FEC against lost packets.
@@ -1508,8 +1510,7 @@ class Player {
     this.control?.close();
     for (const [target, type, handler, options] of this.listeners) target.removeEventListener(type, handler, options);
     for (const timer of this.timers || []) clearInterval(timer);
-    this.writer?.close().catch(() => {});
-    try { this.transport?.close(); } catch { /* Closed already. */ }
+    this.closeTransport();
     try { this.decoder?.close(); } catch { /* Closed already. */ }
     try { this.renderer?.close(); } catch { /* Closed already. */ }
     try { this.audioDecoder?.close(); } catch { /* Closed already. */ }
@@ -1523,6 +1524,13 @@ class Player {
     this.root?.remove();
     document.documentElement.classList.remove("streaming");
     this.options.onClose?.(message, failed);
+  }
+
+  /// Closing the connection drops what was not sent yet, such as a stop message: give it a moment.
+  async closeTransport() {
+    const sent = this.writer?.close().catch(() => {});
+    if (sent) await Promise.race([sent, new Promise(resolve => setTimeout(resolve, CLOSE_WAIT_MS))]);
+    try { this.transport?.close(); } catch { /* Closed already. */ }
   }
 }
 

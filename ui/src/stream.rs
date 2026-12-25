@@ -201,6 +201,9 @@ const MAX_QUEUED_FRAMES: usize = 2;
 /// How often the sender sets the stream's rate on the connection's congestion controller again.
 const RATE_REFRESH: Duration = Duration::from_secs(1);
 
+/// How long the browser's last messages can take after the stream ended.
+const LAST_COMMANDS_WAIT: Duration = Duration::from_millis(200);
+
 /// How often a frame that waits looks for room.
 const ROOM_CHECK: Duration = Duration::from_millis(1);
 
@@ -726,6 +729,10 @@ async fn run(
 		}
 	}
 
+	// The browser's last message, such as a stop, can still be on its way through the reader.
+	if !reader.is_finished() {
+		let _ = tokio::time::timeout(LAST_COMMANDS_WAIT, &mut reader).await;
+	}
 	reader.abort();
 	connection.close(0u32.into(), b"");
 }
@@ -945,15 +952,38 @@ async fn write_message(send: &mut SendStream, kind: u8, payload: &[u8]) -> Resul
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use wtransport::endpoint::endpoint_side::{Client, Server};
+	use wtransport::tls::Sha256Digest;
 
-	#[test]
-	fn tokens_are_single_use_and_bound_to_the_peer() {
-		let webtransport = WebTransport {
+	fn webtransport() -> WebTransport {
+		WebTransport {
 			port: 1,
 			certificate_hash: Mutex::new(None),
 			tokens: Mutex::new(HashMap::new()),
 			epoch: Instant::now(),
-		};
+		}
+	}
+
+	fn params() -> StreamParams {
+		StreamParams {
+			codec: VideoCodec::Hevc,
+			hdr: false,
+			width: 1920,
+			height: 1080,
+			fps: 60,
+			bitrate_kbps: 1000,
+			fec_percent: 20,
+			audio_channels: 2,
+			audio_streams: 1,
+			audio_coupled_streams: 1,
+			audio_mapping: vec![0, 1],
+			audio_sample_rate: 48_000,
+		}
+	}
+
+	#[test]
+	fn tokens_are_single_use_and_bound_to_the_peer() {
+		let webtransport = webtransport();
 		let peer: IpAddr = "192.168.1.2".parse().unwrap();
 		let token = webtransport.issue_token(Some(peer), None).unwrap().token;
 		assert!(!webtransport.redeem(&token, "192.168.1.3".parse().unwrap()));
@@ -977,40 +1007,54 @@ mod tests {
 		assert!(!webtransport.redeem(&proxied, "100.64.0.9".parse().unwrap()));
 	}
 
-	/// A connection whose browser reads nothing any more, and the server's ends of its control stream.
-	/// The browser goes on when the sender is dropped.
-	async fn stalled_connection() -> (Connection, SendStream, RecvStream, std::sync::mpsc::Sender<()>) {
+	/// The server's endpoint, and what a browser needs to connect to it.
+	fn server() -> (Endpoint<Server>, String, Sha256Digest) {
 		let identity = self_signed(&["localhost".to_string()]).unwrap();
 		let certificate = identity.certificate_chain().as_slice()[0].hash();
 		let server = Endpoint::server(server_config("127.0.0.1:0".parse().unwrap(), identity)).unwrap();
 		let url = format!("https://127.0.0.1:{}/stream", server.local_addr().unwrap().port());
+		(server, url, certificate)
+	}
 
+	/// The browser's ends of a stream that is ready.
+	async fn connect(url: String, certificate: Sha256Digest) -> (Endpoint<Client>, Connection, SendStream, RecvStream) {
+		let config = wtransport::ClientConfig::builder()
+			.with_bind_address("127.0.0.1:0".parse().unwrap())
+			.with_server_certificate_hashes([certificate])
+			.build();
+		let endpoint = Endpoint::client(config).unwrap();
+		let connection = endpoint.connect(url).await.unwrap();
+		let (mut send, mut recv) = connection.open_bi().await.unwrap().await.unwrap();
+		write_message(&mut send, CLIENT_START, b"").await.unwrap();
+		read_message(&mut recv).await.unwrap();
+		(endpoint, connection, send, recv)
+	}
+
+	/// The server's ends of a stream that is ready.
+	async fn accept(server: &Endpoint<Server>) -> (Connection, SendStream, RecvStream) {
+		let connection = server.accept().await.await.unwrap().accept().await.unwrap();
+		let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+		read_message(&mut recv).await.unwrap();
+		write_message(&mut send, SERVER_READY, b"").await.unwrap();
+		(connection, send, recv)
+	}
+
+	/// A connection whose browser reads nothing any more, and the server's ends of its control stream.
+	/// The browser goes on when the sender is dropped.
+	async fn stalled_connection() -> (Connection, SendStream, RecvStream, std::sync::mpsc::Sender<()>) {
+		let (server, url, certificate) = server();
 		let (stalled, stall) = std::sync::mpsc::channel::<()>();
 		std::thread::spawn(move || {
 			let runtime = tokio::runtime::Builder::new_current_thread()
 				.enable_all()
 				.build()
 				.unwrap();
-			let _open = runtime.block_on(async {
-				let config = wtransport::ClientConfig::builder()
-					.with_bind_address("127.0.0.1:0".parse().unwrap())
-					.with_server_certificate_hashes([certificate])
-					.build();
-				let endpoint = Endpoint::client(config).unwrap();
-				let connection = endpoint.connect(url).await.unwrap();
-				let (mut send, mut recv) = connection.open_bi().await.unwrap().await.unwrap();
-				write_message(&mut send, CLIENT_START, b"").await.unwrap();
-				read_message(&mut recv).await.unwrap();
-				(endpoint, connection, send, recv)
-			});
+			let _open = runtime.block_on(connect(url, certificate));
 			// The runtime does not run while this waits, so nothing answers the server.
 			let _ = stall.recv();
 		});
 
-		let connection = server.accept().await.await.unwrap().accept().await.unwrap();
-		let (mut send, mut recv) = connection.accept_bi().await.unwrap();
-		read_message(&mut recv).await.unwrap();
-		write_message(&mut send, SERVER_READY, b"").await.unwrap();
+		let (connection, send, recv) = accept(&server).await;
 		(connection, send, recv, stalled)
 	}
 
@@ -1038,32 +1082,13 @@ mod tests {
 		let (_events, events_rx) = mpsc::channel(1);
 		let (commands, _commands_rx) = mpsc::channel(8);
 		let link = StreamLink {
-			params: StreamParams {
-				codec: VideoCodec::Hevc,
-				hdr: false,
-				width: 1920,
-				height: 1080,
-				fps: 60,
-				bitrate_kbps: 1000,
-				fec_percent: 20,
-				audio_channels: 2,
-				audio_streams: 1,
-				audio_coupled_streams: 1,
-				audio_mapping: vec![0, 1],
-				audio_sample_rate: 48_000,
-			},
+			params: params(),
 			video: boxed(video_rx),
 			audio: boxed(audio_rx),
 			events: boxed(events_rx),
 			commands,
 		};
-		let webtransport = Arc::new(WebTransport {
-			port: 1,
-			certificate_hash: Mutex::new(None),
-			tokens: Mutex::new(HashMap::new()),
-			epoch: Instant::now(),
-		});
-		tokio::spawn(run(connection, send, recv, link, webtransport));
+		tokio::spawn(run(connection, send, recv, link, Arc::new(webtransport())));
 
 		let audio_sent = async {
 			// Far more than the connection sends without an answer, so the second frame waits.
@@ -1080,6 +1105,31 @@ mod tests {
 			.await
 			.expect("the audio waits for the video");
 		assert!(video.try_reserve().is_err(), "the second frame did not wait");
+	}
+
+	#[tokio::test]
+	async fn a_stop_counts_when_the_browser_closes_right_after_it() {
+		let (server, url, certificate) = server();
+		let ((connection, send, recv), (_endpoint, browser, mut browser_send, _browser_recv)) =
+			tokio::join!(accept(&server), connect(url, certificate));
+		write_message(&mut browser_send, CLIENT_STOP, b"").await.unwrap();
+		browser_send.finish().await.unwrap();
+		browser.close(0u32.into(), b"");
+		connection.closed().await;
+
+		let (_video, video_rx) = mpsc::channel(1);
+		let (_audio, audio_rx) = mpsc::channel(1);
+		let (_events, events_rx) = mpsc::channel(1);
+		let (commands, mut commands_rx) = mpsc::channel(8);
+		let link = StreamLink {
+			params: params(),
+			video: boxed(video_rx),
+			audio: boxed(audio_rx),
+			events: boxed(events_rx),
+			commands,
+		};
+		run(connection, send, recv, link, Arc::new(webtransport())).await;
+		assert!(matches!(commands_rx.recv().await, Some(ClientEvent::Stop)));
 	}
 
 	#[test]
