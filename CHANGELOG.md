@@ -7,8 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Give the picture the bits of the error correction while a client that reports lost packets (Moonlight) loses none. The share goes from `fec_percentage` down to 10%, and up again at once when packets get lost. Set `adaptive_fec = false` in `[stream.video]` to keep it.
+- Choose how much time the encoder takes for a better picture at the same bitrate, with `quality_level` in `[stream.video]`.
+
 ### Changed
 
+- Fill the bitrate that the client asks for. With a high `fec_percentage`, the video got less than fits in it: at 40%, 17.4 of 30 Mb/s, and now 20.3.
+- Give the stream the CPU before the applications when a game uses every core. This needs `Delegate=yes` and `DelegateSubgroup=` in Moonshine's service.
 - Start the video sooner: the error correction no longer needs seconds of preparation on a slow CPU.
 - Encrypt streams with less CPU time.
 - Answer a client's request for a key frame or a recovery frame up to one frame sooner.

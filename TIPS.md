@@ -30,6 +30,7 @@ See the [Configuration](README.md#configuration) section of the README for the c
   - [Run commands on the host from a client](#run-commands-on-the-host-from-a-client)
   - [Run a desktop environment for a full remote desktop](#run-a-desktop-environment-for-a-full-remote-desktop)
   - [Limit the stream of one application](#limit-the-stream-of-one-application)
+  - [Get a better picture at the same bitrate](#get-a-better-picture-at-the-same-bitrate)
 - **Troubleshooting and tools**
   - [Debug a failing application](#debug-a-failing-application)
   - [Watch per-frame timings from another program](#watch-per-frame-timings-from-another-program)
@@ -506,6 +507,27 @@ Each limit is optional.
 
 Moonshine applies the limits to each client, whatever the client asks for.
 Nightjar shows them under the game as "Overridden on PC for this game".
+
+### Get a better picture at the same bitrate
+
+#### How to
+
+Let the encoder take more time for each frame:
+
+```toml
+[stream.video]
+quality_level = 2 # 0 is the fastest
+```
+
+Watch the host processing latency in the client's statistics, and lower the level when it comes close to the time of a frame (16.7 ms at 60 fps, 8.3 ms at 120 fps).
+
+#### Details
+
+The highest level depends on the GPU and the codec. The log shows it when a stream starts with a level above 0.
+
+The picture also shares the client's bitrate with the packets that repair lost ones (`fec_percentage`).
+Moonlight reports the packets that it misses. While it misses none, Moonshine lowers their share step by step to 10%, and the picture gets the rest. When packets get lost, the share goes up again at once.
+Set `adaptive_fec = false` to keep the share at `fec_percentage`. For Moonlight, `fec_percentage` is otherwise the share at the start and the highest one.
 
 ## Troubleshooting and tools
 
