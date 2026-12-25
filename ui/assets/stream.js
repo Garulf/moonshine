@@ -11,7 +11,7 @@
 // play.js opens a stream with `window.MoonshineStream.open(...)`.
 
 import { FrameShards, parseVideoDatagram } from "/fec.js";
-import { mouseButtonChanges } from "/stream-input.js";
+import { heldWithoutModifiers, mouseButtonChanges } from "/stream-input.js";
 import { OnScreenPad } from "/stream-pad.js";
 import { ExtensionControl } from "/control.js";
 
@@ -50,6 +50,7 @@ const TAP_SLOP_PX = 10; // How far a tap can move.
 const DRAG_GAP_MS = 300; // A touch this soon after a tap starts a drag.
 const SCROLL_SCALE = 2; // Scroll units per CSS pixel of two-finger movement.
 
+const isMac = () => /mac/i.test(navigator.userAgentData?.platform || navigator.platform);
 const isTouchDevice = () => navigator.maxTouchPoints > 0 && Boolean(window.matchMedia?.("(pointer: coarse)").matches);
 
 // KeyboardEvent.code to Windows virtual-key code (what Moonlight sends).
@@ -1127,6 +1128,13 @@ class Player {
       if (!this.held.delete(vk)) return;
     }
     this.sendInput(keyPacket(down, vk, modifiersOf(e)));
+    // macOS sends no keyup for a key that is released while Command is down.
+    if (!down && e.key === "Meta" && isMac()) {
+      for (const key of heldWithoutModifiers(this.held)) {
+        this.held.delete(key);
+        this.sendInput(keyPacket(false, key, modifiersOf(e)));
+      }
+    }
   }
 
   releaseAll() {

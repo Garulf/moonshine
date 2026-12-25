@@ -1,7 +1,7 @@
 // Checks how the browser stream reads mouse buttons and held keys (ui/assets/stream-input.js).
 // node ui/tests/input.mjs
 import assert from "node:assert/strict";
-import { mouseButtonChanges } from "../assets/stream-input.js";
+import { heldWithoutModifiers, mouseButtonChanges } from "../assets/stream-input.js";
 
 const down = button => ({ button, down: true });
 const up = button => ({ button, down: false });
@@ -21,5 +21,9 @@ assert.deepEqual(mouseButtonChanges(2, 0), [up(3)]);
 assert.deepEqual(mouseButtonChanges(1, 2), [up(1), down(3)]);
 assert.deepEqual(mouseButtonChanges(5, 5), []);
 assert.deepEqual(mouseButtonChanges(0, 32), []);
+
+// Command (0x5b) was released: C and F1 go up, and Shift, Control and Alt stay down.
+assert.deepEqual(heldWithoutModifiers(new Set([0x5b, 0x43, 0xa0, 0xa3, 0xa4, 0x70])), [0x43, 0x70]);
+assert.deepEqual(heldWithoutModifiers(new Set()), []);
 
 console.log("input: all checks passed");
