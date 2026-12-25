@@ -385,7 +385,7 @@ pub(super) async fn upload(
 			"The PC could not write the file.",
 		)
 	};
-	let part_path = folder.join(format!("{PART_PREFIX}{name}.{}{PART_SUFFIX}", std::process::id()));
+	let part_path = folder.join(format!("{PART_PREFIX}{}{PART_SUFFIX}", uuid::Uuid::new_v4()));
 	let mut part = PartFile(Some(part_path.clone()));
 	let mut file = tokio::fs::OpenOptions::new()
 		.write(true)
@@ -693,6 +693,41 @@ mod tests {
 		let again = answer(start_upload(&transfer, "aa", "a.txt", 3, "abc").await).await;
 		assert!(again.starts_with("HTTP/1.1 201"), "{again}");
 		assert_eq!(file_names(folder.path()), ["a.txt"]);
+	}
+
+	#[tokio::test]
+	async fn the_longest_name_can_be_uploaded() {
+		let folder = tempfile::tempdir().unwrap();
+		let transfer = transfer(folder.path(), Duration::from_secs(5));
+		let name = "x".repeat(MAX_NAME);
+
+		let answer = answer(start_upload(&transfer, "aa", &name, 3, "abc").await).await;
+
+		assert!(answer.starts_with("HTTP/1.1 201"), "{answer}");
+		assert_eq!(file_names(folder.path()), [name]);
+	}
+
+	#[tokio::test]
+	async fn two_devices_upload_the_same_name_at_once() {
+		let folder = tempfile::tempdir().unwrap();
+		let transfer = transfer(folder.path(), Duration::from_secs(5));
+		let mut first = start_upload(&transfer, "aa", "a.txt", 6, "abc").await;
+		tokio::time::timeout(Duration::from_secs(5), async {
+			while file_names(folder.path()).is_empty() {
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+		})
+		.await
+		.expect("the first upload did not start");
+
+		let second = answer(start_upload(&transfer, "bb", "a.txt", 3, "xyz").await).await;
+		first.write_all(b"def").await.unwrap();
+		let first = answer(first).await;
+
+		assert!(second.starts_with("HTTP/1.1 201"), "{second}");
+		assert!(first.starts_with("HTTP/1.1 201"), "{first}");
+		assert_eq!(std::fs::read(folder.path().join("a.txt")).unwrap(), b"xyz");
+		assert_eq!(std::fs::read(folder.path().join("a (2).txt")).unwrap(), b"abcdef");
 	}
 
 	#[test]
