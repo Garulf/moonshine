@@ -33,6 +33,7 @@ let
       ../Cargo.toml
       ../Cargo.lock
       ../src
+      ../fec
       ../tools
       ../ui
       ../assets

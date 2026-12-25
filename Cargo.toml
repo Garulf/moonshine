@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "tools", "ui"]
+members = [".", "fec", "tools", "ui"]
 resolver = "2"
 
 [workspace.package]
@@ -50,6 +50,7 @@ inout = "0.2.2"
 keyvalues-parser = "0.2.4"
 libc = "0.2.186"
 mdns-sd = "0.20.0"
+moonshine-fec = { path = "fec" }
 moonshine-ui = { path = "ui", optional = true }
 mp4-atom = "0.18.0"
 network-interface = "2.0.5"
@@ -58,7 +59,6 @@ nvml-wrapper = "0.13.0"
 open = "5.3.5"
 opus = "0.3.1"
 pixelforge = { version = "0.18.1", features = ["dmabuf", "pyrowave"] }
-rayon = "1"
 rcgen = "0.14.8"
 rsa = "0.9.10"
 rtsp-types = "0.1.3"

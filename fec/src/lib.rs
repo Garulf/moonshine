@@ -1,4 +1,4 @@
-//! The parity of Moonlight's video FEC: Reed-Solomon over GF(2^8).
+//! The parity of Moonlight's video FEC: Reed-Solomon over GF(2^8). The browser stream uses it too.
 //!
 //! A parity shard is a sum of the block's data shards, each times a coefficient of a Cauchy matrix.
 //! The coefficients are one lookup each, so they need no table per block size.
@@ -20,7 +20,7 @@ const ROWS_PER_TURN: usize = 4;
 /// Write the parity of the first `data_shards` shards of a block into the rest of its shards.
 ///
 /// The shards have the same size, and there are at most 256 of them.
-pub(crate) fn write_parity(shards: &mut [&mut [u8]], data_shards: usize) {
+pub fn write_parity(shards: &mut [&mut [u8]], data_shards: usize) {
 	let (data, parity) = shards.split_at_mut(data_shards);
 	let data = &*data;
 	let parity_shards = parity.len();

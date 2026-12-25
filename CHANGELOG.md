@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Answer a client's request for a key frame or a recovery frame up to one frame sooner.
 - Send rumble and other controller feedback at once, not up to 10 ms later.
 - Compute the error correction of large frames with less CPU time.
+- Send large frames to a browser sooner: their error correction no longer needs a table for each new frame size.
 - Refresh the list of applications faster: icon themes are searched once, and only when an application has no picture.
 
 ### Fixed
@@ -22,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Make box art without holding up the threads that send a running stream.
 - Look for new applications without holding up those threads either.
 - Do not scan every application source again on each refresh when one of them cannot be read.
+- Keep the sound and the rumble going in a browser while a large frame waits for the network.
 
 ## [v0.23.0] - 24-12-2026
 

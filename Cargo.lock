@@ -2540,6 +2540,7 @@ dependencies = [
  "keyvalues-parser",
  "libc",
  "mdns-sd",
+ "moonshine-fec",
  "moonshine-ui",
  "mp4-atom",
  "network-interface",
@@ -2552,7 +2553,6 @@ dependencies = [
  "pixelforge-ash",
  "qrcode",
  "quinn-udp 0.6.1",
- "rayon",
  "rcgen",
  "reed-solomon-simd",
  "rsa",
@@ -2590,6 +2590,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "moonshine-fec"
+version = "0.23.0"
+dependencies = [
+ "fec-rs",
+ "rayon",
+]
+
+[[package]]
 name = "moonshine-tools"
 version = "0.23.0"
 dependencies = [
@@ -2607,13 +2615,13 @@ dependencies = [
 name = "moonshine-ui"
 version = "0.23.0"
 dependencies = [
- "fec-rs",
  "futures-util",
  "getrandom 0.3.4",
  "http-body-util",
  "hyper",
  "hyper-tungstenite",
  "hyper-util",
+ "moonshine-fec",
  "quinn-proto",
  "rustls",
  "serde",

@@ -24,7 +24,7 @@
 //!
 //! A video frame is cut into shards of one size (the last one padded with zeros), in blocks of
 //! at most 255 shards. Each block has its data shards (index `0..data`), then its Reed-Solomon
-//! parity shards (index `data..data + parity`), as `fec-rs` (Moonlight's code) makes them. A block
+//! parity shards (index `data..data + parity`), the same as Moonlight's. A block
 //! can be rebuilt from any `data` of its shards. The shard size is the datagram's length minus the
 //! header; data shard `i` of a block is at byte `(first + i) * shard size` of the frame.
 //!
@@ -194,15 +194,22 @@ const CERTIFICATE_ROTATION: Duration = Duration::from_secs(10 * 24 * 60 * 60);
 /// datagrams.
 const DATAGRAM_SEND_BUFFER: usize = 8 * 1024 * 1024;
 
-/// The sender waits while more than this many average frames are queued. Then the backend's
+/// A frame waits while more than this many average frames are queued. Then the backend's
 /// pipeline drops captures before it encodes them, which keeps the stream decodable.
 const MAX_QUEUED_FRAMES: usize = 2;
 
 /// How often the sender sets the stream's rate on the connection's congestion controller again.
 const RATE_REFRESH: Duration = Duration::from_secs(1);
 
-/// The longest the sender waits for room for one frame before it drops it.
+/// How often a frame that waits looks for room.
+const ROOM_CHECK: Duration = Duration::from_millis(1);
+
+/// The longest a frame waits for room before it is dropped.
+#[cfg(not(test))]
 const MAX_FRAME_WAIT: Duration = Duration::from_millis(500);
+/// Longer than the test of a waiting frame takes on a busy computer.
+#[cfg(test)]
+const MAX_FRAME_WAIT: Duration = Duration::from_secs(60);
 
 /// The largest control message from the browser.
 const MAX_CONTROL_MESSAGE: usize = 64 * 1024;
@@ -604,11 +611,14 @@ async fn run(
 	let mut audio_sequence = 0u32;
 	let mut audio_too_large = false;
 	let mut skip_until_key_frame = false;
-	let mut fec = Fec::new(link.params.fec_percent);
+	let fec = Fec::new(link.params.fec_percent);
+	// The frame that waits for room on the connection. Audio and control messages go on meanwhile,
+	// and the backend drops captures, as nothing takes its next frame.
+	let mut waiting: Option<WaitingFrame> = None;
 
 	loop {
 		tokio::select! {
-			frame = link.video.next() => {
+			frame = link.video.next(), if waiting.is_none() => {
 				let Some(frame) = frame else { break };
 				if rate_set_at.elapsed() >= RATE_REFRESH {
 					congestion::set_stream_rate(connection.quic_connection(), rate);
@@ -624,16 +634,20 @@ async fn run(
 				if skip_until_key_frame && !frame.key_frame {
 					continue;
 				}
-				match send_frame(&connection, &frame, average_frame, &webtransport, &mut fec).await {
-					Ok(true) => skip_until_key_frame = false,
-					Ok(false) => {
-						// The frame did not fit: everything after it is useless until a key frame.
+				let max_shard = connection.max_datagram_size().unwrap_or(0).saturating_sub(VIDEO_HEADER);
+				if max_shard == 0 {
+					break;
+				}
+				match fec.datagrams(&frame, webtransport.micros(frame.captured_at), max_shard) {
+					Some(datagrams) => waiting = Some(WaitingFrame::new(datagrams)),
+					None => {
+						tracing::warn!("A frame of {} bytes is too large to send.", frame.data.len());
 						skip_until_key_frame = true;
 						let _ = link.commands.try_send(ClientEvent::RequestKeyFrame);
 					},
-					Err(()) => break,
 				}
 			},
+			() = tokio::time::sleep(ROOM_CHECK), if waiting.is_some() => {},
 			packet = link.audio.next() => {
 				let Some(packet) = packet else { break };
 				let mut datagram = Vec::with_capacity(13 + packet.len());
@@ -697,77 +711,82 @@ async fn run(
 			_ = &mut reader => break,
 			_ = connection.closed() => break,
 		}
+
+		if let Some(frame) = waiting.take() {
+			match frame.send(&connection, average_frame * MAX_QUEUED_FRAMES) {
+				Ok(Progress::Sent) => skip_until_key_frame = false,
+				Ok(Progress::NoRoom(frame)) => waiting = Some(frame),
+				Ok(Progress::Dropped) => {
+					// Everything after this frame is useless until a key frame.
+					skip_until_key_frame = true;
+					let _ = link.commands.try_send(ClientEvent::RequestKeyFrame);
+				},
+				Err(()) => break,
+			}
+		}
 	}
 
 	reader.abort();
 	connection.close(0u32.into(), b"");
 }
 
-/// Send one frame as datagrams. Waits while the send queue is long, so that the backend drops
-/// captures instead. Returns false when the frame was dropped, and an error when the connection is
-/// gone.
-async fn send_frame(
-	connection: &Connection,
-	frame: &VideoFrame,
-	average_frame: usize,
-	webtransport: &WebTransport,
-	fec: &mut Fec,
-) -> Result<bool, ()> {
-	let max_datagram = connection.max_datagram_size().ok_or(())?;
-	if max_datagram <= VIDEO_HEADER {
-		return Err(());
-	}
-	let flags = u8::from(frame.key_frame) | (u8::from(frame.recovery) << 1);
-	let timestamp = webtransport.micros(frame.captured_at);
-	let Some(datagrams) = fec.datagrams(frame, flags, timestamp, max_datagram - VIDEO_HEADER) else {
-		tracing::warn!("A frame of {} bytes is too large to send.", frame.data.len());
-		return Ok(false);
-	};
-	let bytes: usize = datagrams.iter().map(Vec::len).sum();
+/// A frame that is cut into datagrams, until the connection has room for all of them.
+struct WaitingFrame {
+	datagrams: Vec<Vec<u8>>,
+	since: Instant,
+}
 
-	// Wait while the queue holds more than a few frames, or the frame does not fit.
-	let quic = connection.quic_connection();
-	let limit = average_frame * MAX_QUEUED_FRAMES;
-	let started = Instant::now();
-	loop {
-		let space = quic.datagram_send_buffer_space();
+/// What became of a [`WaitingFrame`].
+enum Progress {
+	Sent,
+	/// The send queue is still too long: try again later.
+	NoRoom(WaitingFrame),
+	Dropped,
+}
+
+impl WaitingFrame {
+	fn new(datagrams: Vec<Vec<u8>>) -> Self {
+		Self {
+			datagrams,
+			since: Instant::now(),
+		}
+	}
+
+	/// Send the frame, unless more than `queue_limit` bytes are queued before it or it does not fit
+	/// in the queue. An error means that the connection is gone.
+	fn send(self, connection: &Connection, queue_limit: usize) -> Result<Progress, ()> {
+		let bytes: usize = self.datagrams.iter().map(Vec::len).sum();
+		let space = connection.quic_connection().datagram_send_buffer_space();
 		let queued = DATAGRAM_SEND_BUFFER.saturating_sub(space);
-		if space >= bytes && queued <= limit {
-			break;
+		if space < bytes || queued > queue_limit {
+			if self.since.elapsed() <= MAX_FRAME_WAIT {
+				return Ok(Progress::NoRoom(self));
+			}
+			tracing::debug!("Dropped a frame of {bytes} bytes: the network is too slow.");
+			return Ok(Progress::Dropped);
 		}
-		if started.elapsed() > MAX_FRAME_WAIT {
-			tracing::debug!(
-				"Dropped a frame of {} bytes: the network is too slow.",
-				frame.data.len()
-			);
-			return Ok(false);
-		}
-		tokio::time::sleep(Duration::from_millis(1)).await;
-	}
 
-	for datagram in datagrams {
-		match connection.send_datagram(datagram) {
-			Ok(()) => {},
-			// The path's datagram size shrank since the shards were cut: the next frame fits.
-			Err(SendDatagramError::TooLarge) => return Ok(false),
-			Err(_) => return Err(()),
+		for datagram in self.datagrams {
+			match connection.send_datagram(datagram) {
+				Ok(()) => {},
+				// The path's datagram size shrank since the shards were cut: the next frame fits.
+				Err(SendDatagramError::TooLarge) => return Ok(Progress::Dropped),
+				Err(_) => return Err(()),
+			}
 		}
+		Ok(Progress::Sent)
 	}
-	Ok(true)
 }
 
 /// Cuts frames into shards and adds Reed-Solomon parity shards.
 struct Fec {
 	percent: usize,
-	/// Codecs by (data shards, parity shards).
-	codecs: HashMap<(usize, usize), fec_rs::ReedSolomon>,
 }
 
 impl Fec {
 	fn new(percent: u8) -> Self {
 		Self {
 			percent: usize::from(percent),
-			codecs: HashMap::new(),
 		}
 	}
 
@@ -793,7 +812,8 @@ impl Fec {
 
 	/// The datagrams of `frame`, with at most `max_shard` bytes of shard each. `None` when the
 	/// frame is too large.
-	fn datagrams(&mut self, frame: &VideoFrame, flags: u8, timestamp: u64, max_shard: usize) -> Option<Vec<Vec<u8>>> {
+	fn datagrams(&self, frame: &VideoFrame, timestamp: u64, max_shard: usize) -> Option<Vec<Vec<u8>>> {
+		let flags = u8::from(frame.key_frame) | (u8::from(frame.recovery) << 1);
 		let length = frame.data.len();
 		let shards = length.div_ceil(max_shard).max(1);
 		// Even shards: the padding is less than one byte per shard.
@@ -803,35 +823,15 @@ impl Fec {
 			return None;
 		}
 
-		let mut datagrams = Vec::new();
+		let mut datagrams: Vec<Vec<u8>> = Vec::new();
 		let mut first = 0;
 		for block in 0..blocks {
 			// Spread the shards evenly over the blocks.
 			let data = shards / blocks + usize::from(block < shards % blocks);
 			let parity = self.parity(data);
-			let mut block_shards: Vec<Vec<u8>> = (0..data + parity)
-				.map(|index| {
-					let mut shard = vec![0u8; shard_size];
-					if index < data {
-						let start = ((first + index) * shard_size).min(length);
-						let end = (start + shard_size).min(length);
-						shard[..end - start].copy_from_slice(&frame.data[start..end]);
-					}
-					shard
-				})
-				.collect();
-			if parity > 0 {
-				let codec = match self.codecs.entry((data, parity)) {
-					std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-					std::collections::hash_map::Entry::Vacant(entry) => {
-						entry.insert(fec_rs::ReedSolomon::new(data, parity).ok()?)
-					},
-				};
-				codec.encode(&mut block_shards).ok()?;
-			}
-
-			for (index, shard) in block_shards.into_iter().enumerate() {
-				let mut datagram = Vec::with_capacity(VIDEO_HEADER + shard.len());
+			let block_start = datagrams.len();
+			for index in 0..data + parity {
+				let mut datagram = Vec::with_capacity(VIDEO_HEADER + shard_size);
 				datagram.push(DATAGRAM_VIDEO);
 				datagram.push(flags);
 				datagram.extend_from_slice(&frame.number.to_le_bytes());
@@ -844,8 +844,19 @@ impl Fec {
 				datagram.extend_from_slice(&(first as u16).to_le_bytes());
 				datagram.extend_from_slice(&(length as u32).to_le_bytes());
 				datagram.extend_from_slice(&timestamp.to_le_bytes());
-				datagram.extend_from_slice(&shard);
+				if index < data {
+					let start = ((first + index) * shard_size).min(length);
+					datagram.extend_from_slice(&frame.data[start..(start + shard_size).min(length)]);
+				}
+				// The padding of the frame's last shard, or the room for a parity shard.
+				datagram.resize(VIDEO_HEADER + shard_size, 0);
 				datagrams.push(datagram);
+			}
+			if parity > 0 {
+				let mut block_shards: Vec<&mut [u8]> = (datagrams[block_start..].iter_mut())
+					.map(|datagram| &mut datagram[VIDEO_HEADER..])
+					.collect();
+				moonshine_fec::write_parity(&mut block_shards, data);
 			}
 			first += data;
 		}
@@ -966,8 +977,128 @@ mod tests {
 		assert!(!webtransport.redeem(&proxied, "100.64.0.9".parse().unwrap()));
 	}
 
+	/// A connection whose browser reads nothing any more, and the server's ends of its control stream.
+	/// The browser goes on when the sender is dropped.
+	async fn stalled_connection() -> (Connection, SendStream, RecvStream, std::sync::mpsc::Sender<()>) {
+		let identity = self_signed(&["localhost".to_string()]).unwrap();
+		let certificate = identity.certificate_chain().as_slice()[0].hash();
+		let server = Endpoint::server(server_config("127.0.0.1:0".parse().unwrap(), identity)).unwrap();
+		let url = format!("https://127.0.0.1:{}/stream", server.local_addr().unwrap().port());
+
+		let (stalled, stall) = std::sync::mpsc::channel::<()>();
+		std::thread::spawn(move || {
+			let runtime = tokio::runtime::Builder::new_current_thread()
+				.enable_all()
+				.build()
+				.unwrap();
+			let _open = runtime.block_on(async {
+				let config = wtransport::ClientConfig::builder()
+					.with_bind_address("127.0.0.1:0".parse().unwrap())
+					.with_server_certificate_hashes([certificate])
+					.build();
+				let endpoint = Endpoint::client(config).unwrap();
+				let connection = endpoint.connect(url).await.unwrap();
+				let (mut send, mut recv) = connection.open_bi().await.unwrap().await.unwrap();
+				write_message(&mut send, CLIENT_START, b"").await.unwrap();
+				read_message(&mut recv).await.unwrap();
+				(endpoint, connection, send, recv)
+			});
+			// The runtime does not run while this waits, so nothing answers the server.
+			let _ = stall.recv();
+		});
+
+		let connection = server.accept().await.await.unwrap().accept().await.unwrap();
+		let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+		read_message(&mut recv).await.unwrap();
+		write_message(&mut send, SERVER_READY, b"").await.unwrap();
+		(connection, send, recv, stalled)
+	}
+
+	fn boxed<T: Send + 'static>(receiver: mpsc::Receiver<T>) -> BoxStream<T> {
+		Box::pin(futures_util::stream::unfold(receiver, |mut receiver| async move {
+			receiver.recv().await.map(|item| (item, receiver))
+		}))
+	}
+
+	fn frame(number: u32, length: usize) -> VideoFrame {
+		VideoFrame {
+			data: vec![1; length],
+			key_frame: number == 1,
+			recovery: false,
+			number,
+			captured_at: Instant::now(),
+		}
+	}
+
+	#[tokio::test]
+	async fn audio_goes_on_while_a_frame_waits_for_room() {
+		let (connection, send, recv, _stalled) = stalled_connection().await;
+		let (video, video_rx) = mpsc::channel(1);
+		let (audio, audio_rx) = mpsc::channel(1);
+		let (_events, events_rx) = mpsc::channel(1);
+		let (commands, _commands_rx) = mpsc::channel(8);
+		let link = StreamLink {
+			params: StreamParams {
+				codec: VideoCodec::Hevc,
+				hdr: false,
+				width: 1920,
+				height: 1080,
+				fps: 60,
+				bitrate_kbps: 1000,
+				fec_percent: 20,
+				audio_channels: 2,
+				audio_streams: 1,
+				audio_coupled_streams: 1,
+				audio_mapping: vec![0, 1],
+				audio_sample_rate: 48_000,
+			},
+			video: boxed(video_rx),
+			audio: boxed(audio_rx),
+			events: boxed(events_rx),
+			commands,
+		};
+		let webtransport = Arc::new(WebTransport {
+			port: 1,
+			certificate_hash: Mutex::new(None),
+			tokens: Mutex::new(HashMap::new()),
+			epoch: Instant::now(),
+		});
+		tokio::spawn(run(connection, send, recv, link, webtransport));
+
+		let audio_sent = async {
+			// Far more than the connection sends without an answer, so the second frame waits.
+			video.send(frame(1, 2_000_000)).await.unwrap();
+			video.send(frame(2, 1000)).await.unwrap();
+			video.send(frame(3, 1000)).await.unwrap();
+			for _ in 0..5 {
+				audio.send(vec![0; 100]).await.unwrap();
+			}
+			// The last packet was taken too.
+			drop(audio.reserve().await.unwrap());
+		};
+		tokio::time::timeout(Duration::from_secs(9), audio_sent)
+			.await
+			.expect("the audio waits for the video");
+		assert!(video.try_reserve().is_err(), "the second frame did not wait");
+	}
+
+	#[test]
+	fn the_parity_covers_the_shards_without_their_headers() {
+		// One byte of data in each of two shards, and 100% parity.
+		let datagrams = Fec::new(100).datagrams(&frame(1, 2), 42, 1).unwrap();
+		let shards: Vec<u8> = datagrams.iter().map(|datagram| datagram[VIDEO_HEADER]).collect();
+		assert_eq!(
+			datagrams.iter().map(|d| (d[8], d[9], d[10])).collect::<Vec<_>>(),
+			[(0, 2, 2), (1, 2, 2), (2, 2, 2), (3, 2, 2)]
+		);
+		let mut expected = [vec![1u8], vec![1], vec![0], vec![0]];
+		let mut parity: Vec<&mut [u8]> = expected.iter_mut().map(Vec::as_mut_slice).collect();
+		moonshine_fec::write_parity(&mut parity, 2);
+		assert_eq!(shards, expected.concat());
+	}
+
 	/// Writes test vectors for `ui/tests/fec.mjs`, which checks the browser's decoder against
-	/// `fec-rs`: `FEC_VECTORS=<file> cargo test -p moonshine-ui fec_vectors`, then
+	/// the server's encoder: `FEC_VECTORS=<file> cargo test -p moonshine-ui fec_vectors`, then
 	/// `node ui/tests/fec.mjs <file>`.
 	#[test]
 	fn fec_vectors() {
@@ -992,7 +1123,7 @@ mod tests {
 			(50, 54_321),
 			(0, 5000),
 		] {
-			let mut fec = Fec::new(percent);
+			let fec = Fec::new(percent);
 			let frame = VideoFrame {
 				data: (0..length).map(|_| random() as u8).collect(),
 				key_frame: true,
@@ -1000,7 +1131,7 @@ mod tests {
 				number: 7,
 				captured_at: Instant::now(),
 			};
-			let datagrams = fec.datagrams(&frame, 1, 42, 1000).unwrap();
+			let datagrams = fec.datagrams(&frame, 42, 1000).unwrap();
 			frames.push(serde_json::json!({
 				"percent": percent,
 				"data": hex(&frame.data),

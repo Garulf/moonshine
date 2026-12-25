@@ -1,9 +1,10 @@
 use std::time::Instant;
 
+use moonshine_fec::write_parity;
+
 use crate::session::SessionKeysReceiver;
 use crate::session::stream::cipher::{Aead, Cipher};
 
-use crate::session::stream::video::fec::write_parity;
 use crate::session::stream::video::gf16;
 use crate::session::stream::video::shard_batch::{ShardBatch, ShardBuf};
 

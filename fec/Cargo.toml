@@ -1,0 +1,10 @@
+[package]
+name = "moonshine-fec"
+version.workspace = true
+edition = "2024"
+description = "The parity of Moonshine's video packets."
+license = "BSD-2-Clause"
+
+[dependencies]
+fec-rs = "0.1.0"
+rayon = "1"
