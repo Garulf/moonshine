@@ -215,6 +215,20 @@ const SETTINGS: &[SettingSpec] = &[
 		100,
 		Some("%"),
 	),
+	bounded(
+		setting(
+			"quality_level",
+			&["stream", "video", "quality_level"],
+			VIDEO,
+			"Encoder quality",
+			"0 is the fastest. A higher level gives a better picture at the same bitrate, and each frame takes longer to encode. A level that the GPU does not have uses its highest.",
+			Kind::Number,
+			Effect::NextStream,
+		),
+		0,
+		10,
+		None,
+	),
 	setting(
 		"rate_control",
 		&["stream", "video", "rate_control"],

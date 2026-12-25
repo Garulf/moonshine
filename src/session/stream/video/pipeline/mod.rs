@@ -1005,6 +1005,7 @@ impl VideoPipelineInner {
 			Codec::AV1 => EncodeConfig::av1(shape.width, shape.height),
 		}
 		.with_encoder_tuning_mode(EncoderTuningMode::LowLatency)
+		.with_quality_level(self.quality_level(&context, codec, pixel_format, bit_depth))
 		.with_chroma_format(pixel_format)
 		.with_bit_depth(bit_depth)
 		.with_source(Source::Rgb(self.rgb_source(RgbFormat::BGRx, source, source_size)))
@@ -1062,6 +1063,26 @@ impl VideoPipelineInner {
 		})?;
 
 		Ok(StreamEncoder::Video(encoder))
+	}
+
+	/// The configured quality level, or the highest one this GPU has for the format.
+	fn quality_level(
+		&self,
+		context: &VideoContext,
+		codec: Codec,
+		chroma: ChromaFormat,
+		depth: pixelforge::BitDepth,
+	) -> u32 {
+		let wanted = self.config.quality_level;
+		if wanted == 0 {
+			return 0;
+		}
+		let highest = context.encode_quality_levels(codec, chroma, depth).saturating_sub(1);
+		tracing::info!(
+			"Encoding at quality level {} (this GPU has 0 to {highest}).",
+			wanted.min(highest)
+		);
+		wanted.min(highest)
 	}
 
 	/// PyroWave's encoder, for the browser. It is made for the first frame, and again whenever a

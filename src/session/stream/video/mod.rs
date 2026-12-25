@@ -148,6 +148,14 @@ pub struct VideoStreamConfig {
 	#[serde(default)]
 	pub dynamic_hdr: bool,
 }
+	/// How hard the encoder searches for the best way to encode a frame.
+	///
+	/// `0` is the fastest. A higher level gives a better picture at the same bitrate, and each
+	/// frame takes longer to encode. The highest level depends on the GPU and the codec; a level
+	/// above it is lowered to it. PyroWave has no levels.
+	#[serde(default)]
+	pub quality_level: u32,
+
 
 fn default_adaptive_bitrate() -> bool {
 	true
@@ -231,6 +239,7 @@ const PACKET_VIDEO_PERCENT: u64 = 95;
 ///
 /// The parity is `fec_percentage` percent of the video, not of the whole stream. Sunshine takes
 /// that share off the whole, which leaves a stream with much FEC well below what the client asked
+			quality_level: 0,
 /// for: at 40%, 30 Mb/s became 17.4 Mb/s of video, 25 Mb/s on the wire.
 pub fn video_bitrate_within(configured: usize, fec_percentage: u8, audio_bitrate: usize) -> usize {
 	let configured = configured as u64;
