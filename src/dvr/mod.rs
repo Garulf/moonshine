@@ -282,6 +282,26 @@ impl Tap {
 		buffer.audio.push_back(packet);
 	}
 
+	/// The writer of recording `id` is done. When nobody stopped it, the stream records no more.
+	fn recording_ended(&self, id: &str, result: &Result<Clip, Reason>) {
+		let ended = self
+			.buffer
+			.lock()
+			.unwrap()
+			.recording
+			.take_if(|recording| recording.id == id);
+		if ended.is_none() {
+			return;
+		}
+		match result {
+			Ok(clip) => tracing::info!("Saved the recording {} before it was stopped.", clip.id),
+			Err(reason) => tracing::warn!("The recording {id} failed: {}.", reason.as_str()),
+		}
+		if let Some(dvr) = self.dvr() {
+			dvr.changed();
+		}
+	}
+
 	/// Seconds of video from a keyframe in the buffer.
 	fn buffered_secs(&self, now: Instant) -> u32 {
 		let buffer = self.buffer.lock().unwrap();
@@ -490,8 +510,8 @@ impl Dvr {
 		}
 	}
 
-	/// Why a new clip or recording cannot start now, if it cannot.
-	fn refusal(&self) -> Result<(Arc<Tap>, PathBuf), Reason> {
+	/// Why a new clip or recording cannot start now, if it cannot. It needs `free` bytes on the disk.
+	fn refusal(&self, free: u64) -> Result<(Arc<Tap>, PathBuf), Reason> {
 		let config = self.config();
 		if !config.enabled {
 			return Err(Reason::Disabled);
@@ -501,15 +521,13 @@ impl Dvr {
 		};
 		let folder = config.folder().ok_or(Reason::PermissionDenied)?;
 		std::fs::create_dir_all(&folder).map_err(|e| Reason::of(&e))?;
-		if used_bytes(&folder) >= config.quota_bytes() {
-			return Err(Reason::QuotaExceeded);
-		}
+		check_room(&folder, config.quota_bytes(), free)?;
 		Ok((tap, folder))
 	}
 
 	/// Save the buffer's last `seconds` (`None`: all of it) as a clip.
 	pub async fn save_clip(&self, seconds: Option<u32>) -> Result<Clip, Reason> {
-		let (tap, folder) = self.refusal()?;
+		let (tap, folder) = self.refusal(0)?;
 		let ring = self.config().ring_seconds;
 		let seconds = seconds.unwrap_or(ring).clamp(MIN_CLIP_SECS, ring.max(MIN_CLIP_SECS));
 		let (video, audio) = {
@@ -553,7 +571,8 @@ impl Dvr {
 
 	/// Start a recording of the stream, from its newest keyframe.
 	pub fn start_recording(&self) -> Result<(), Reason> {
-		let (tap, folder) = self.refusal()?;
+		let (tap, folder) = self.refusal(SPARE_BYTES)?;
+		let quota = self.config().quota_bytes();
 		let mut buffer = tap.buffer.lock().unwrap();
 		if buffer.recording.is_some() {
 			return Err(Reason::Busy);
@@ -575,11 +594,15 @@ impl Dvr {
 		let id = format!("rec-{}", unix_ms());
 		let facts = tap.facts.clone();
 		let audio_layout = tap.audio.lock().unwrap().clone();
-		let thread_id = id.clone();
+		let (thread_id, thread_tap) = (id.clone(), Arc::downgrade(&tap));
 		std::thread::Builder::new()
 			.name("dvr-record".into())
 			.spawn(move || {
-				let _ = finished.send(record(&folder, &thread_id, &facts, audio_layout, received));
+				let result = record(&folder, &thread_id, &facts, audio_layout, received, quota);
+				if let Some(tap) = thread_tap.upgrade() {
+					tap.recording_ended(&thread_id, &result);
+				}
+				let _ = finished.send(result);
 			})
 			.map_err(|_| Reason::IoError)?;
 		buffer.recording = Some(Recording {
@@ -717,9 +740,34 @@ fn used_bytes(folder: &Path) -> u64 {
 		.sum()
 }
 
+/// What the user may still write to the disk of `folder`; `None` when it does not tell.
+fn free_bytes(folder: &Path) -> Option<u64> {
+	rustix::fs::statvfs(folder)
+		.ok()
+		.filter(|disk| disk.f_blocks > 0)
+		.map(|disk| disk.f_bavail.saturating_mul(disk.f_frsize))
+}
+
+/// Whether the clips in `folder` are below `quota`, and its disk has `free` bytes.
+fn check_room(folder: &Path, quota: u64, free: u64) -> Result<(), Reason> {
+	if used_bytes(folder) >= quota {
+		return Err(Reason::QuotaExceeded);
+	}
+	if free_bytes(folder).is_some_and(|bytes| bytes < free) {
+		return Err(Reason::DiskFull);
+	}
+	Ok(())
+}
+
 fn writable(folder: &Path) -> bool {
 	std::fs::metadata(folder).is_ok_and(|metadata| metadata.is_dir() && !metadata.permissions().readonly())
 }
+
+/// How often a recording checks that there is room for more.
+const ROOM_CHECK: Duration = Duration::from_secs(1);
+/// What a recording leaves free on the disk besides the room for its index: more than a stream
+/// writes between two checks.
+const SPARE_BYTES: u64 = 128 << 20;
 
 /// How often a recording's file and journal go to disk.
 const JOURNAL_FLUSH: Duration = Duration::from_secs(1);
@@ -859,9 +907,17 @@ fn summarize(
 	duration_ms: u64,
 ) -> Result<Clip, Reason> {
 	let clip = summary(id, kind, facts, size, duration_ms);
-	let data = serde_json::to_vec_pretty(&clip).map_err(|_| Reason::IoError)?;
-	std::fs::write(folder.join(format!("{id}.json")), data).map_err(|e| Reason::of(&e))?;
+	write_summary(folder, &clip).map_err(|e| Reason::of(&e))?;
 	Ok(clip)
+}
+
+/// Write the summary of `clip`, or none: a clip that has one is complete.
+fn write_summary(folder: &Path, clip: &Clip) -> std::io::Result<()> {
+	let path = folder.join(format!("{}.json", clip.id));
+	let data = serde_json::to_vec_pretty(clip).map_err(std::io::Error::other)?;
+	std::fs::write(&path, data).inspect_err(|_| {
+		let _ = std::fs::remove_file(&path);
+	})
 }
 
 fn summary(id: &str, kind: &str, facts: &StreamFacts, size: u64, duration_ms: u64) -> Clip {
@@ -888,7 +944,8 @@ fn summary(id: &str, kind: &str, facts: &StreamFacts, size: u64, duration_ms: u6
 }
 
 /// Finish the recordings in `folder` that a stopped host left without their index, from their
-/// journals: the clips recovered.
+/// journals: the clips recovered. A recording that cannot be read or written now stays for the
+/// next start.
 pub fn recover_folder(folder: &Path) -> Vec<Clip> {
 	let journals: Vec<PathBuf> = std::fs::read_dir(folder)
 		.into_iter()
@@ -900,21 +957,15 @@ pub fn recover_folder(folder: &Path) -> Vec<Clip> {
 	let mut recovered = Vec::new();
 	for journal in journals {
 		let (pending, video) = (journal.with_extension("pending"), journal.with_extension("mp4"));
-		let result = (|| -> Result<Clip, String> {
-			let mut clip: Clip = serde_json::from_slice(&std::fs::read(&pending).map_err(|e| e.to_string())?)
-				.map_err(|e| e.to_string())?;
-			let records = std::fs::read(&journal).map_err(|e| e.to_string())?;
-			let file = std::fs::OpenOptions::new()
-				.read(true)
-				.write(true)
-				.open(&video)
-				.map_err(|e| e.to_string())?;
-			let (size, ticks) = mp4::recover(file, &records).map_err(|e| e.to_string())?;
+		let result = (|| -> std::io::Result<Clip> {
+			let mut clip: Clip = serde_json::from_slice(&std::fs::read(&pending)?).map_err(std::io::Error::other)?;
+			let records = std::fs::read(&journal)?;
+			let file = std::fs::OpenOptions::new().read(true).write(true).open(&video)?;
+			let (size, ticks) = mp4::recover(file, &records)?;
 			clip.size_bytes = size;
 			clip.duration_ms = ticks * 1000 / u64::from(mp4::VIDEO_TIMESCALE);
 			clip.recovered = true;
-			let data = serde_json::to_vec_pretty(&clip).map_err(|e| e.to_string())?;
-			std::fs::write(journal.with_extension("json"), data).map_err(|e| e.to_string())?;
+			write_summary(folder, &clip)?;
 			Ok(clip)
 		})();
 		match result {
@@ -924,7 +975,10 @@ pub fn recover_folder(folder: &Path) -> Vec<Clip> {
 			},
 			Err(e) => {
 				tracing::warn!("Could not recover the recording {}: {e}", journal.display());
-				// A file with nothing to keep goes too.
+				let nothing_to_keep = e.kind() == std::io::ErrorKind::InvalidData;
+				if !nothing_to_keep && video.try_exists().unwrap_or(true) {
+					continue;
+				}
 				if !journal.with_extension("json").exists() {
 					let _ = std::fs::remove_file(&video);
 				}
@@ -970,13 +1024,15 @@ fn write_clip(
 	}
 }
 
-/// A recording's thread: write the samples until the channel closes.
+/// A recording's thread: write the samples until the channel closes, or there is no room for more.
+/// When that fails, the files stay for [`recover_folder`].
 fn record(
 	folder: &Path,
 	id: &str,
 	facts: &StreamFacts,
 	audio_layout: Option<(OpusLayout, u32)>,
 	samples: std::sync::mpsc::Receiver<Sample>,
+	quota: u64,
 ) -> Result<Clip, Reason> {
 	let first = loop {
 		match samples.recv() {
@@ -988,10 +1044,33 @@ fn record(
 	let mut writer = ClipWriter::new(folder, id, facts, audio_layout, &first)?;
 	let path = writer.path.clone();
 	let journal = folder.join(format!("{id}.journal"));
+	let remove_journal = || {
+		let _ = std::fs::remove_file(&journal);
+		let _ = std::fs::remove_file(journal.with_extension("pending"));
+	};
+	if let Err(e) = writer.keep_journal(&journal, &summary(id, "manual", facts, 0, 0)) {
+		let _ = std::fs::remove_file(&path);
+		remove_journal();
+		return Err(Reason::of(&e));
+	}
+	let mut checked = first.at;
 	let written = (|| {
-		writer.keep_journal(&journal, &summary(id, "manual", facts, 0, 0))?;
 		writer.video(first)?;
 		for sample in samples {
+			let at = match &sample {
+				Sample::Video(frame) => frame.at,
+				Sample::Audio(packet) => packet.at,
+			};
+			if at.saturating_duration_since(checked) >= ROOM_CHECK {
+				checked = at;
+				if let Err(reason) = check_room(folder, quota, SPARE_BYTES + writer.writer.index_bytes()) {
+					tracing::warn!(
+						"The recording {id} ends, as there is no room for more: {}.",
+						reason.as_str()
+					);
+					break;
+				}
+			}
 			match sample {
 				Sample::Video(frame) => writer.video(frame)?,
 				Sample::Audio(packet) => writer.audio(&packet)?,
@@ -999,15 +1078,12 @@ fn record(
 		}
 		writer.finish()
 	})();
-	let result = match written {
-		Ok((size, duration_ms, _)) => summarize(folder, id, "manual", facts, size, duration_ms),
-		Err(e) => {
-			let _ = std::fs::remove_file(&path);
-			Err(Reason::of(&e))
-		},
-	};
-	let _ = std::fs::remove_file(&journal);
-	let _ = std::fs::remove_file(journal.with_extension("pending"));
+	let result = written
+		.map_err(|e: std::io::Error| Reason::of(&e))
+		.and_then(|(size, duration_ms, _)| summarize(folder, id, "manual", facts, size, duration_ms));
+	if result.is_ok() {
+		remove_journal();
+	}
 	result
 }
 
@@ -1132,6 +1208,60 @@ mod tests {
 		.await
 		.expect("the clip is still being saved");
 		assert_eq!(dvr.clips().len(), 1);
+	}
+
+	#[tokio::test]
+	async fn a_recording_over_the_quota_is_finished() {
+		let folder = tempfile::tempdir().unwrap();
+		let dvr = dvr(folder.path());
+		let tap = dvr.tap(Some(facts())).unwrap();
+		let start = Instant::now();
+		tap.video(start, true, KEY);
+		dvr.start_recording().unwrap();
+		// Other clips take the rest of the quota.
+		let other = std::fs::File::create(folder.path().join("other.mp4")).unwrap();
+		other.set_len(dvr.config().quota_bytes()).unwrap();
+		for n in 1..=90 {
+			tap.video(start + Duration::from_secs(1) * n / 60, false, DELTA);
+		}
+		tokio::time::timeout(Duration::from_secs(10), async {
+			while dvr.status().recording {
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+		})
+		.await
+		.expect("the recording still runs");
+		let clips = dvr.clips();
+		assert_eq!(clips.len(), 1);
+		assert!((990..=1010).contains(&clips[0].duration_ms), "{}", clips[0].duration_ms);
+		assert!(!folder.path().join(format!("{}.journal", clips[0].id)).exists());
+		assert_eq!(dvr.start_recording(), Err(Reason::QuotaExceeded));
+	}
+
+	#[test]
+	fn a_full_disk_has_no_room() {
+		let folder = tempfile::tempdir().unwrap();
+		assert_eq!(check_room(folder.path(), 1, 0), Ok(()));
+		assert_eq!(check_room(folder.path(), 1, u64::MAX), Err(Reason::DiskFull));
+		assert_eq!(check_room(folder.path(), 0, 0), Err(Reason::QuotaExceeded));
+	}
+
+	#[test]
+	fn a_recording_that_cannot_be_read_now_stays() {
+		let folder = tempfile::tempdir().unwrap();
+		let file = |extension: &str| folder.path().join(format!("rec-1234567890.{extension}"));
+		std::fs::write(file("mp4"), b"video").unwrap();
+		std::fs::write(file("journal"), b"journal").unwrap();
+		// Reading a folder as a file fails.
+		std::fs::create_dir(file("pending")).unwrap();
+		assert!(recover_folder(folder.path()).is_empty());
+		assert!(file("mp4").exists() && file("journal").exists());
+		// A journal that names nothing leaves nothing to keep.
+		std::fs::remove_dir(file("pending")).unwrap();
+		let pending = summary("rec-1234567890", "manual", &facts(), 0, 0);
+		std::fs::write(file("pending"), serde_json::to_vec(&pending).unwrap()).unwrap();
+		assert!(recover_folder(folder.path()).is_empty());
+		assert!(!file("mp4").exists() && !file("journal").exists() && !file("pending").exists());
 	}
 
 	#[test]

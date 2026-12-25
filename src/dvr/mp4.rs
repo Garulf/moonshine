@@ -282,6 +282,13 @@ impl<W: Write + Seek> Writer<W> {
 		self.video.duration()
 	}
 
+	/// The most the index of the samples so far takes: for each its offset, size and duration, and
+	/// its number when it is a keyframe.
+	pub fn index_bytes(&self) -> u64 {
+		let audio = self.audio.as_ref().map_or(0, |(_, track)| track.sizes.len());
+		64 * 1024 + 24 * (self.video.sizes.len() + audio) as u64
+	}
+
 	/// Write the index and finish the file: its size.
 	pub fn finish(mut self) -> io::Result<u64> {
 		let mdat_size = self.position - self.mdat_start;
