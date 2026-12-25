@@ -22,7 +22,7 @@ use x509_parser::prelude::*;
 use zeroize::Zeroizing;
 
 use crate::pake::{self, PakeHost};
-use crate::state::PersistentState;
+use crate::state::{DeviceRecord, PersistentState};
 
 /// How a pending client pairs.
 pub(crate) enum PairingKind {
@@ -222,7 +222,8 @@ pub struct PairedDevice {
 /// How long a pairing request waits for its PIN before it is no longer listed.
 pub(crate) const PAIRING_REQUEST_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
-/// How often a device's last-seen time is saved to disk while it makes requests.
+/// How often a device's last-seen time is saved to disk while it makes requests: with the first
+/// request of each interval since the Unix epoch.
 const LAST_SEEN_SAVE_INTERVAL_SECS: u64 = 10 * 60;
 
 fn unix_secs(time: SystemTime) -> u64 {
@@ -408,11 +409,15 @@ impl ClientManager {
 
 	/// Record that a paired device made a request.
 	pub(crate) fn record_seen(&self, fingerprint: &str) {
-		let now = unix_secs(SystemTime::now());
+		self.record_seen_at(fingerprint, unix_secs(SystemTime::now()));
+	}
+
+	fn record_seen_at(&self, fingerprint: &str, now: u64) {
+		let interval = |record: &DeviceRecord| record.last_seen / LAST_SEEN_SAVE_INTERVAL_SECS;
 		let _ = self.state.update_device(
 			fingerprint,
 			|record| record.last_seen = now,
-			|old, new| new.last_seen.saturating_sub(old.last_seen) >= LAST_SEEN_SAVE_INTERVAL_SECS,
+			|old, new| interval(old) != interval(new),
 		);
 	}
 
@@ -901,6 +906,23 @@ mod tests {
 		let state = PersistentState::load(dir.path().join("state.toml")).unwrap();
 		let manager = ClientManager::with_state(host.cert.pem(), host.signing_key.serialize_pem(), state).unwrap();
 		(manager, pake::fingerprint(host.cert.der()))
+	}
+
+	#[test]
+	fn the_last_seen_time_of_a_device_that_polls_is_saved() {
+		let dir = tempfile::tempdir().unwrap();
+		let (manager, _) = manager(&dir);
+		manager.persist_paired_cert("aabb").unwrap();
+		let start = unix_secs(SystemTime::now());
+		let polls: Vec<u64> = (0..=60).map(|minute| start + minute * 60).collect();
+
+		for now in &polls {
+			manager.record_seen_at("aabb", *now);
+		}
+
+		let saved = PersistentState::load(dir.path().join("state.toml")).unwrap();
+		let (_, record) = saved.paired_devices().unwrap().remove(0);
+		assert!(polls.last().unwrap() - record.last_seen < LAST_SEEN_SAVE_INTERVAL_SECS);
 	}
 
 	#[test]
