@@ -13,6 +13,9 @@ RestartSec=5s
 # its own cgroups. Moonshine itself runs in the `main` subgroup.
 Delegate=yes
 DelegateSubgroup=main
+# On a stop, only Moonshine gets the signal: it stops the application itself, which then has time
+# to save.
+KillMode=mixed
 
 [Install]
 WantedBy=multi-user.target
