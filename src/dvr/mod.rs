@@ -725,6 +725,8 @@ struct ClipWriter {
 	path: PathBuf,
 	first: Instant,
 	last: Option<VideoFrame>,
+	/// The ticks of the frames written so far.
+	video_ticks: u64,
 	frame_ticks: u32,
 	audio_ticks: u32,
 	audio_started: bool,
@@ -759,6 +761,7 @@ impl ClipWriter {
 			path,
 			first: first.at,
 			last: None,
+			video_ticks: 0,
 			frame_ticks: mp4::VIDEO_TIMESCALE / facts.fps.max(1),
 			audio_ticks,
 			audio_started: false,
@@ -797,9 +800,12 @@ impl ClipWriter {
 
 	fn video(&mut self, frame: VideoFrame) -> std::io::Result<()> {
 		if let Some(last) = self.last.take() {
-			let ticks = frame.at.saturating_duration_since(last.at).as_micros() as u64 * 9 / 100;
-			self.writer
-				.video(&last.data, last.key, ticks.clamp(1, u64::from(u32::MAX)) as u32)?;
+			// Each frame lasts until the next one's time from the start, so that rounding never adds up.
+			let end = (frame.at.saturating_duration_since(self.first).as_nanos() * u128::from(mp4::VIDEO_TIMESCALE)
+				/ 1_000_000_000) as u64;
+			let ticks = end.saturating_sub(self.video_ticks).clamp(1, u64::from(u32::MAX)) as u32;
+			self.writer.video(&last.data, last.key, ticks)?;
+			self.video_ticks += u64::from(ticks);
 			self.journal()?;
 		}
 		self.last = Some(frame);
@@ -1093,6 +1099,23 @@ mod tests {
 		assert_eq!(dvr.clips().len(), 1);
 		dvr.untap();
 		assert_eq!(dvr.status().reason, Reason::NotStreaming);
+	}
+
+	#[test]
+	fn a_long_recording_keeps_its_length() {
+		let folder = tempfile::tempdir().unwrap();
+		let start = Instant::now();
+		let frame = |n: u32| VideoFrame {
+			at: start + Duration::from_secs(1) * n / 60,
+			key: n == 0,
+			data: Arc::from(if n == 0 { KEY } else { DELTA }),
+		};
+		let mut writer = ClipWriter::new(folder.path(), "rec-1234567890", &facts(), None, &frame(0)).unwrap();
+		for n in 0..=3600 {
+			writer.video(frame(n)).unwrap();
+		}
+		// A minute: the last frame still waits for the next one's time.
+		assert_eq!(writer.writer.video_duration(), 60 * u64::from(mp4::VIDEO_TIMESCALE));
 	}
 
 	#[test]
