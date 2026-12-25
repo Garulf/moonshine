@@ -584,9 +584,10 @@ async fn run_packet_consumer(
 			let records = (ctx.pyrowave_records && !ctx.fec_gf16 && ctx.video_format == VideoFormat::PyroWave)
 				.then(|| pyrowave_records::lay_out(&packet.data, ctx.packet_size - NV_VIDEO_PACKET_SIZE, header))
 				.flatten();
-			if let Some(records) = &records {
-				packet.data.clone_from(&records.data);
-			}
+			let record_starts = records.map(|records| {
+				packet.data = records.data;
+				records.record_starts
+			});
 			if let Some(time) = capture_time {
 				packet.data.splice(0..0, time.to_le_bytes());
 			}
@@ -615,7 +616,7 @@ async fn run_packet_consumer(
 					&mut sequence_number,
 					rtp_timestamp,
 					latency_100us,
-					records.as_ref().map(|records| records.record_starts.as_slice()),
+					record_starts.as_deref(),
 				)
 			};
 			match shards {
