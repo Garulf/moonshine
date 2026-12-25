@@ -1149,8 +1149,8 @@ impl Webserver {
 			})
 			.await;
 
-		if initialize_result.is_err() {
-			return xml_error(400, "Failed to start session");
+		if let Err(error) = initialize_result {
+			return xml_error(400, error.message());
 		}
 		self.session_manager
 			.set_session_client(peer_cert_fingerprint, permissions)
@@ -1294,13 +1294,11 @@ impl Webserver {
 
 		match self.session_manager.stage_resume_keys(request.keys).await {
 			Ok(()) => {},
-			Err(()) => {
-				let message = "Failed to stage resume session keys".to_string();
-				tracing::warn!("{message}");
+			Err(error) => {
 				self.session_manager
 					.resume_refused(peer_cert_fingerprint.as_deref())
 					.await;
-				return xml_error(400, &message);
+				return xml_error(400, error.message());
 			},
 		}
 		let permissions = self.device_permissions(&peer_cert_fingerprint);

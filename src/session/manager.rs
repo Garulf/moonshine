@@ -88,6 +88,44 @@ pub(crate) enum Join {
 	Refused(&'static str),
 }
 
+/// Why a new session does not start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartError {
+	/// There is a session already.
+	GameRuns,
+	/// A part of the session failed.
+	Failed,
+}
+
+impl StartError {
+	/// What the client shows.
+	pub fn message(self) -> &'static str {
+		match self {
+			Self::GameRuns => "A game already runs on this PC. Resume it, or quit it first.",
+			Self::Failed => "The session failed to start. The log of Moonshine says why.",
+		}
+	}
+}
+
+/// Why a client cannot resume the session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResumeError {
+	/// The session ended, or there was none.
+	NoGame,
+	/// The session still launches.
+	Starting,
+}
+
+impl ResumeError {
+	/// What the client shows.
+	pub fn message(self) -> &'static str {
+		match self {
+			Self::NoGame => "The game does not run any more. Start it again.",
+			Self::Starting => "The game is still starting. Try again in a moment.",
+		}
+	}
+}
+
 /// A snapshot of the current session.
 #[derive(Clone, Debug)]
 pub struct SessionStatus {
@@ -535,13 +573,13 @@ impl SessionManager {
 	/// Initialize a new session with the provided context. Waits while the last one still stops.
 	///
 	/// The session is not launched until `launch_session` is called.
-	pub async fn initialize_session(&self, mut context: SessionContext) -> Result<(), ()> {
+	pub async fn initialize_session(&self, mut context: SessionContext) -> Result<(), StartError> {
 		self.last_session_stopped().await;
 		let mut guard = self.inner.lock().await;
 
 		if guard.session.is_some() {
 			tracing::warn!("Session already initialized, rejecting InitializeSession command.");
-			return Err(());
+			return Err(StartError::GameRuns);
 		}
 
 		// Extract the raw keys from context and create the watch channel.
@@ -549,7 +587,7 @@ impl SessionManager {
 			SessionKeys::Keys(data) => data,
 			SessionKeys::Rx(_) => {
 				tracing::error!("Session keys already initialized as a watch receiver");
-				return Err(());
+				return Err(StartError::Failed);
 			},
 		};
 		let (keys_tx, rx) = watch::channel(session_keys);
@@ -573,7 +611,7 @@ impl SessionManager {
 		let Ok(session) = session else {
 			// The parts that did start stop.
 			let _ = stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown);
-			return Err(());
+			return Err(StartError::Failed);
 		};
 		guard.sessions += 1;
 		let number = guard.sessions;
@@ -803,11 +841,10 @@ impl SessionManager {
 
 	/// Start a session for a browser, through all of a Moonlight client's steps.
 	async fn start_browser_session(&self, request: &BrowserStreamRequest) -> Result<(), String> {
-		let failed = "The session failed to start. The log of Moonshine says why.";
 		let (video, audio) = request.streams()?;
 		self.initialize_session(request.session_context())
 			.await
-			.map_err(|()| failed)?;
+			.map_err(StartError::message)?;
 
 		let launched = tokio::time::timeout(
 			std::time::Duration::from_secs(crate::session::APP_LAUNCH_HTTP_TIMEOUT_SECS),
@@ -827,7 +864,7 @@ impl SessionManager {
 			|| self.start_session().await.is_err()
 		{
 			let _ = self.stop_session().await;
-			return Err(failed.to_string());
+			return Err(StartError::Failed.message().to_string());
 		}
 		Ok(())
 	}
@@ -1253,16 +1290,16 @@ impl SessionManager {
 
 	/// Store keys from `/resume` until RTSP PLAY activates them.
 	/// The running client keeps its keys until then because ANNOUNCE can reject the new client.
-	pub(crate) async fn stage_resume_keys(&self, keys: SessionKeyData) -> Result<(), ()> {
+	pub(crate) async fn stage_resume_keys(&self, keys: SessionKeyData) -> Result<(), ResumeError> {
 		let mut guard = self.inner.lock().await;
 		let stream_timeout = guard.settings.stream_timeout;
 		let Some(session) = &mut guard.session else {
 			tracing::warn!("No active streaming session to resume.");
-			return Err(());
+			return Err(ResumeError::NoGame);
 		};
 		if session.stop.is_shutdown_triggered() {
 			tracing::warn!("Session is shutting down; rejecting resume.");
-			return Err(());
+			return Err(ResumeError::NoGame);
 		}
 		if matches!(session.state, SessionState::Launched { .. }) {
 			// The client that launched the session went away before it started the streams, so no
@@ -1272,8 +1309,8 @@ impl SessionManager {
 			return Ok(());
 		}
 		let Some(active) = session.active_mut() else {
-			tracing::warn!("No active streaming session to resume.");
-			return Err(());
+			tracing::warn!("The session still launches; rejecting resume.");
+			return Err(ResumeError::Starting);
 		};
 		// The owner's handshake follows; a guest's that did not end is given up.
 		if let Some(guest) = active.guest_handshake.take() {
@@ -1484,6 +1521,18 @@ mod tests {
 			started: SystemTime::now(),
 			application_stop: Duration::ZERO,
 		}
+	}
+
+	#[tokio::test]
+	async fn a_refused_client_learns_whether_a_game_runs() {
+		let manager = manager();
+		let keys = || SessionKeyData::new(vec![0; 16], 1);
+		assert_eq!(manager.stage_resume_keys(keys()).await, Err(ResumeError::NoGame));
+		manager.inner.lock().await.session = Some(launching());
+		assert_eq!(manager.stage_resume_keys(keys()).await, Err(ResumeError::Starting));
+		let second = manager.initialize_session(launching().context).await;
+		assert_eq!(second, Err(StartError::GameRuns));
+		manager.stop_session().await.unwrap();
 	}
 
 	#[tokio::test]
