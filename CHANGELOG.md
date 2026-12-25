@@ -31,6 +31,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Look for new applications without holding up those threads either.
 - Do not scan every application source again on each refresh when one of them cannot be read.
 - Keep the sound and the rumble going in a browser while a large frame waits for the network.
+- Give an application time to save when systemd stops Moonshine (`KillMode=mixed` in the service), and let its `post_command` finish.
+- Show a game in the clients and the control panel while it still launches, and tell a client why it cannot start or resume one.
+- Start the next game only after the last one stopped, also with a long `stop_timeout_secs`.
+- Start the stream also when logind does not answer.
+- Send video over a VPN that carries smaller packets than the client asks for.
+- Recover the picture at once after a frame that could not be read from the encoder.
+- Keep the sound of long recordings in time with the picture, and put the surround channels of clips in the right order.
+- Save a recording when the disk or `quota_gb` is full, and do not hold up streams when the clips folder is slow.
+- Save clips again after a device disconnected while one was saved.
+- Do not take the microphone of a guest that may only watch, and end the stream of a guest when its device is unpaired.
+- Release held keys, buttons and sticks when a browser or a guest loses its connection, and a guest's controllers when it may no longer use them.
+- Take touch on a second screen.
+- Give a controller the right virtual gamepad, and its motion sensors, when another client resumes the session.
+- Let a device upload again after its connection was lost, and take files with long names.
+- Keep the synced profiles when their file is damaged or cannot be saved.
+- Show the computer in clients on networks that come up after Moonshine started.
+- Send every mouse button from a browser while another one is held, and release the keys that macOS keeps down after a Command shortcut.
+- Close a browser stream that is stopped while it starts.
+- Keep comments and manual changes in `config.toml` when the control panel changes it, and let the keyboard layout be cleared.
+- Start scanned desktop applications in the folder of their entry, let a user's entry replace the system's, and find icons with dots in their name.
+- Find Lutris cover art next to a `pga_db` in another folder.
 
 ## [v0.23.0] - 24-12-2026
 
