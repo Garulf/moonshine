@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Context, Poll};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http_body_util::BodyExt;
@@ -36,6 +36,8 @@ pub const CONTENT_PATH: &str = "files/content";
 
 /// The bytes a download reads at a time.
 const CHUNK: usize = 64 * 1024;
+/// How long an upload may send nothing before it ends, so a device that vanished can upload again.
+const UPLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// What the name of a part file starts and ends with.
 const PART_PREFIX: &str = ".";
 const PART_SUFFIX: &str = ".moonshine-part";
@@ -92,11 +94,11 @@ impl FilesConfig {
 }
 
 /// The transfer folder and the uploads that run.
-#[derive(Default)]
 pub(crate) struct FileTransfer {
 	config: RwLock<FilesConfig>,
 	/// The devices whose upload runs.
 	uploads: Mutex<HashSet<String>>,
+	idle_timeout: Duration,
 }
 
 impl FileTransfer {
@@ -104,6 +106,7 @@ impl FileTransfer {
 		Self {
 			config: RwLock::new(config),
 			uploads: Mutex::default(),
+			idle_timeout: UPLOAD_IDLE_TIMEOUT,
 		}
 	}
 
@@ -392,10 +395,7 @@ pub(super) async fn upload(
 		.map_err(failed)?;
 	let mut body = request.into_body();
 	let mut received = 0u64;
-	while let Some(frame) = body.frame().await {
-		let Ok(frame) = frame else {
-			break;
-		};
+	while let Ok(Some(Ok(frame))) = tokio::time::timeout(transfer.idle_timeout, body.frame()).await {
 		if let Ok(data) = frame.into_data() {
 			received += data.len() as u64;
 			file.write_all(&data).await.map_err(failed)?;
@@ -615,7 +615,85 @@ impl Body for FileBody {
 
 #[cfg(test)]
 mod tests {
+	use hyper::service::service_fn;
+	use hyper_util::rt::TokioIo;
+	use tokio::io::{AsyncReadExt, DuplexStream};
+
 	use super::*;
+
+	fn transfer(folder: &Path, idle_timeout: Duration) -> Arc<FileTransfer> {
+		let config = FilesConfig {
+			transfer: true,
+			folder: Some(folder.to_path_buf()),
+			..Default::default()
+		};
+		Arc::new(FileTransfer {
+			idle_timeout,
+			..FileTransfer::new(config)
+		})
+	}
+
+	/// Start an upload of `length` bytes from `device`, which sends only `body` for now.
+	async fn start_upload(
+		transfer: &Arc<FileTransfer>,
+		device: &'static str,
+		name: &str,
+		length: usize,
+		body: &str,
+	) -> DuplexStream {
+		let (mut client, server) = tokio::io::duplex(4096);
+		let transfer = transfer.clone();
+		tokio::spawn(async move {
+			let service = service_fn(|request| {
+				let transfer = transfer.clone();
+				async move {
+					let permissions = Permissions(Permissions::FILE_UPLOAD);
+					Ok::<_, Infallible>(serve(&transfer, request, LIST_PATH, device, permissions).await)
+				}
+			});
+			super::super::http_connection(Duration::from_secs(5))
+				.serve_connection(TokioIo::new(server), service)
+				.await
+		});
+		let request = format!(
+			"POST /files?name={name} HTTP/1.1\r\nhost: pc\r\nconnection: close\r\ncontent-length: {length}\r\n\r\n{body}"
+		);
+		client.write_all(request.as_bytes()).await.unwrap();
+		client
+	}
+
+	async fn answer(mut client: DuplexStream) -> String {
+		let mut answer = String::new();
+		tokio::time::timeout(Duration::from_secs(5), client.read_to_string(&mut answer))
+			.await
+			.expect("the upload was not answered")
+			.unwrap();
+		answer
+	}
+
+	fn file_names(folder: &Path) -> Vec<String> {
+		let mut names: Vec<String> = std::fs::read_dir(folder)
+			.unwrap()
+			.map(|entry| entry.unwrap().file_name().into_string().unwrap())
+			.collect();
+		names.sort();
+		names
+	}
+
+	#[tokio::test]
+	async fn a_device_that_vanished_can_upload_again() {
+		let folder = tempfile::tempdir().unwrap();
+		let transfer = transfer(folder.path(), Duration::from_millis(100));
+
+		let vanished = answer(start_upload(&transfer, "aa", "a.txt", 10, "abc").await).await;
+
+		assert!(vanished.starts_with("HTTP/1.1 400"), "{vanished}");
+		assert!(vanished.contains("incomplete_upload"), "{vanished}");
+		assert!(file_names(folder.path()).is_empty());
+		let again = answer(start_upload(&transfer, "aa", "a.txt", 3, "abc").await).await;
+		assert!(again.starts_with("HTTP/1.1 201"), "{again}");
+		assert_eq!(file_names(folder.path()), ["a.txt"]);
+	}
 
 	#[test]
 	fn names_are_one_plain_component() {
