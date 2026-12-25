@@ -37,7 +37,8 @@ mod reported_fec;
 mod shard_batch;
 
 pub use crate::session::compositor::frame::FrameColorSpace;
-use gso_socket::{BatchOutcome, OutageTracker, UdpGsoSocket};
+pub(super) use gso_socket::OutageTracker;
+use gso_socket::{BatchOutcome, UdpGsoSocket};
 use live::LiveVideo;
 pub(crate) use pipeline::KcmpProbe;
 use pipeline::{BatchPayload, MAX_FRAMES_IN_FLIGHT, PacketBatch, VideoPipeline};
@@ -1226,7 +1227,7 @@ fn spawn_handle_video_packets(
 		let mut client_address = address.current();
 		// Epoch of the last reset fired; batches packetized before it carry old counters.
 		let mut reset_epoch = 0u32;
-		let mut outages = OutageTracker::default();
+		let mut outages = OutageTracker::new("video");
 		// Rate-limits the GSO-fallback warning.
 		let mut last_send_warn: Option<std::time::Instant> = None;
 
@@ -1340,7 +1341,7 @@ fn spawn_handle_video_packets(
 								last_send = tokio::time::Instant::now();
 								match sent {
 									Ok(outcome) => {
-										outages.report(&outcome, addr);
+										outages.report(outcome.error.as_ref(), addr);
 										if let Some(encoded) = encoded {
 											live.timing.sent(encoded, now, last_send.into_std());
 										}

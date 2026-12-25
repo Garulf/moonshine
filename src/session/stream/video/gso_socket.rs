@@ -76,7 +76,7 @@ pub(crate) struct BatchOutcome {
 	/// Chunks sent per shard because the kernel rejected the GSO send.
 	pub fallback_chunks: u32,
 	/// Why packets were not sent, for the first of them.
-	error: Option<std::io::Error>,
+	pub error: Option<std::io::Error>,
 }
 
 impl BatchOutcome {
@@ -93,31 +93,39 @@ impl BatchOutcome {
 }
 
 /// Tells when failing sends to a client start and stop, so that each outage is reported once.
-#[derive(Default)]
 pub(crate) struct OutageTracker {
+	/// What the packets carry, for the messages.
+	stream: &'static str,
 	/// When the first and the last failure of the current outage were.
 	outage: Option<(Instant, Instant)>,
 }
 
 impl OutageTracker {
-	/// Log when sending to `addr` stops working and when it works again.
-	pub fn report(&mut self, outcome: &BatchOutcome, addr: std::net::SocketAddr) {
+	/// A tracker for the packets of `stream`: "video" or "audio".
+	pub fn new(stream: &'static str) -> Self {
+		Self { stream, outage: None }
+	}
+
+	/// Log when sending to `addr` stops working and when it works again. `error`: why the last
+	/// packets were not sent, if they were not.
+	pub fn report(&mut self, error: Option<&std::io::Error>, addr: std::net::SocketAddr) {
 		let now = Instant::now();
-		if let Some(e) = &outcome.error {
+		let stream = self.stream;
+		if let Some(e) = error {
 			if self.failed(now) {
-				let advice = if e.raw_os_error() == Some(libc::EMSGSIZE) {
+				let advice = if stream == "video" && e.raw_os_error() == Some(libc::EMSGSIZE) {
 					" The packets are larger than the network carries: set a smaller `max_packet_size` in \
 					 `[stream.video]`."
 				} else {
 					""
 				};
 				tracing::warn!(
-					"Failed to send video packets to {addr}: {e}.{advice} This is not repeated until sending works."
+					"Failed to send {stream} packets to {addr}: {e}.{advice} This is not repeated until sending works."
 				);
 			}
 		} else if let Some(outage) = self.succeeded(now) {
 			tracing::info!(
-				"Video packets are sent again after failing for {:.1} s.",
+				"The {stream} packets are sent again after failing for {:.1} s.",
 				outage.as_secs_f64()
 			);
 		}
@@ -539,7 +547,7 @@ mod tests {
 	fn an_outage_is_reported_once() {
 		let start = Instant::now();
 		let at = |millis| start + Duration::from_millis(millis);
-		let mut outages = OutageTracker::default();
+		let mut outages = OutageTracker::new("video");
 		assert_eq!(outages.succeeded(start), None);
 		assert!(outages.failed(start));
 		assert!(!outages.failed(at(16)));

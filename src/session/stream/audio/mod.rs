@@ -12,6 +12,7 @@ use tokio::sync::{mpsc, watch};
 use crate::session::SessionKeysReceiver;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::ping_routes::{ClientAddress, PingRoutes, Port, Routed};
+use crate::session::stream::video::OutageTracker;
 use crate::session::stream::{StartSignal, StartWaiter};
 use tee::AudioTee;
 
@@ -946,6 +947,7 @@ fn spawn_handle_audio_packets(
 
 		// A PING may have come before the start.
 		let mut client_address = address.current();
+		let mut outages = OutageTracker::new("audio");
 
 		// Trigger session shutdown when the audio packet stream stops.
 		let _stop_token = stop.trigger_shutdown_token(SessionShutdownReason::AudioPacketHandlerStopped);
@@ -966,17 +968,16 @@ fn spawn_handle_audio_packets(
 									let _ = browser.try_send(packet[RTP_HEADER_SIZE..].to_vec());
 								}
 							} else if let Some(client_address) = client_address {
-								if let Err(e) = socket.send_to(packet.as_slice(), client_address).await {
-									tracing::warn!("Failed to send packet to client: {e}");
-								}
+								let sent = socket.send_to(packet.as_slice(), client_address).await;
+								outages.report(sent.as_ref().err(), client_address);
 								// Parity packets are not repeated: a data packet is worth more.
 								if let Some((repeater, loss)) = repeats.as_mut()
 									&& packet.len() > RTP_HEADER_SIZE
 									&& packet[1] & 0x7f == OPUS_PAYLOAD_TYPE
 									&& let Some(repeat) = repeater.sent(packet, loss.load(Ordering::Relaxed))
-									&& let Err(e) = socket.send_to(repeat.as_slice(), client_address).await
 								{
-									tracing::warn!("Failed to send a repeated packet to client: {e}");
+									let sent = socket.send_to(repeat.as_slice(), client_address).await;
+									outages.report(sent.as_ref().err(), client_address);
 								}
 							}
 						},
