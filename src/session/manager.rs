@@ -1549,10 +1549,11 @@ mod tests {
 		let keys = || SessionKeyData::new(vec![0; 16], 1);
 		assert_eq!(manager.stage_resume_keys(keys()).await, Err(ResumeError::NoGame));
 		manager.inner.lock().await.session = Some(launching());
-		assert_eq!(manager.stage_resume_keys(keys()).await, Err(ResumeError::Starting));
-		let second = manager.initialize_session(launching().context).await;
-		assert_eq!(second, Err(StartError::GameRuns));
+		let resumed = manager.stage_resume_keys(keys()).await;
+		let launched = manager.initialize_session(launching().context).await;
 		manager.stop_session().await.unwrap();
+		assert_eq!(resumed, Err(ResumeError::Starting));
+		assert_eq!(launched, Err(StartError::GameRuns));
 	}
 
 	#[tokio::test]
@@ -1586,12 +1587,15 @@ mod tests {
 		assert!(manager.status().await.is_none());
 		manager.inner.lock().await.session = Some(launching());
 		let context = manager.get_session_context().await.unwrap();
-		assert_eq!(context.map(|context| context.application_id), Some(7));
-		let status = manager.status().await.expect("a session");
-		assert_eq!(status.phase, SessionPhase::Launched);
-		assert_eq!(status.context.application.title, "Game");
+		let status = manager.status().await;
+		// The manager cannot drop with a session in a test.
 		manager.stop_session().await.unwrap();
 		assert!(manager.status().await.is_none());
+
+		assert_eq!(context.map(|context| context.application_id), Some(7));
+		let status = status.expect("a session");
+		assert_eq!(status.phase, SessionPhase::Launched);
+		assert_eq!(status.context.application.title, "Game");
 	}
 
 	#[test]
