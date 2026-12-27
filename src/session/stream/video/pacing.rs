@@ -212,6 +212,21 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn the_pace_after_lost_frames_adds_nothing_to_a_slower_send_rate() {
+		const SHARD: usize = 1408;
+		let send_rate = send_rate(50, 23_404_000, 40);
+		let mut pacer = Pacer::new(None, true);
+		let before = (pacer.group(SHARD, None, send_rate), pacer.bits_per_second);
+		assert_eq!(before, (Some(4), 50_000_000));
+		// 1.5 times a client's 40 Mb/s.
+		let after = (pacer.group(SHARD, Some(60_000_000), send_rate), pacer.bits_per_second);
+		assert_eq!(after, before);
+		// 1.5 times 30 Mb/s is slower, and the packets go one by one.
+		let after = (pacer.group(SHARD, Some(45_000_000), send_rate), pacer.bits_per_second);
+		assert_eq!(after, (Some(1), 45_000_000));
+	}
+
+	#[tokio::test]
 	async fn groups_leave_a_millisecond_apart() {
 		let mut pacer = Pacer::new(Some(1_000_000_000), true);
 		let group = pacer.group(1440, None, None).unwrap();

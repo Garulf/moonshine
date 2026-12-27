@@ -1408,6 +1408,18 @@ impl VideoStreamHandle {
 		Self::for_tests_at(0, rate_control::FecPolicy::Fixed(0), 0).0
 	}
 
+	/// What the sender reads for the next frame: the FEC share, the pace after lost frames, and the
+	/// rate for a `send_rate_mbps`, once the encoder took `encoder_bps`.
+	pub(crate) fn paces_at(&self, encoder_bps: u32, send_rate_mbps: u32) -> (u8, Option<u64>, Option<u64>) {
+		self.live.set_encoder_bps(encoder_bps);
+		let fec = self.live.fec_percentage();
+		(
+			fec,
+			self.live.loss_pace(),
+			pacing::send_rate(send_rate_mbps, self.live.encoder_bps(), fec),
+		)
+	}
+
 	/// The same for a client that launched with these settings, and what its encoder is told.
 	pub(crate) fn for_tests_at(
 		launch_kbps: u32,
@@ -1651,6 +1663,38 @@ mod tests {
 					(0.99..=1.01).contains(&share),
 					"{fec}% FEC takes {share} of {configured}"
 				);
+			}
+		}
+	}
+
+	#[test]
+	fn no_share_of_fec_sends_more_than_the_clients_bitrate() {
+		const AUDIO: usize = 96_000;
+		// UDP and IPv4 headers, and the stream's.
+		const PACKET: usize = 1392 + 16 + 28;
+		for limit in [10_000_000, 30_000_000, 40_000_000] {
+			for fec in [10, 15, 20, 25, 30, 35, 40] {
+				let frame = vec![0; video_bitrate_within(limit, fec, AUDIO) / 8 / 60];
+				let packets = packetizer::Packetizer::new(false, test_keys())
+					.packetize(
+						&frame,
+						packetizer::FrameType::Predicted,
+						0,
+						1392,
+						2,
+						fec,
+						1,
+						&mut 0,
+						0,
+						0,
+						None,
+					)
+					.unwrap()
+					.shard_count();
+				// The last data packet and the last parity packet of a frame are rounded up.
+				let rounded = 2 * PACKET * 8 * 60;
+				let sent = packets * PACKET * 8 * 60 + AUDIO;
+				assert!(sent <= limit + rounded, "{fec}% FEC: {sent} of {limit}");
 			}
 		}
 	}

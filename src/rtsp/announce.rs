@@ -502,6 +502,18 @@ mod tests {
 	}
 
 	#[test]
+	fn a_client_can_ask_for_unmarked_packets() {
+		for (value, marked) in [("0", false), ("5", true)] {
+			let streams = streams(&[
+				("x-nv-vqos[0].qosTrafficType", value),
+				("x-nv-aqos.qosTrafficType", value),
+			])
+			.unwrap();
+			assert_eq!((streams.video.qos, streams.audio.qos), (marked, marked), "{value}");
+		}
+	}
+
+	#[test]
 	fn a_client_that_reports_missed_packets_has_room_for_a_better_picture() {
 		const REPORTS: (&str, &str) = ("x-ml-general.featureFlags", "3");
 		let config = VideoStreamConfig::default();

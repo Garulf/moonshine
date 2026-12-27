@@ -318,6 +318,55 @@ mod tests {
 	}
 
 	#[test]
+	fn a_live_bitrate_reaches_the_encoder_the_parity_and_the_pace_at_once() {
+		let (mut requests, mut changes) = requests_with(FecPolicy::Reported(40));
+		let now = Instant::now();
+		for frame in 1..=3u32 {
+			let mut lost = block_report(80);
+			lost[..4].copy_from_slice(&frame.to_be_bytes());
+			requests.handle(FEC_STATUS_MESSAGE, &lost);
+		}
+		requests.poll(now);
+		assert_eq!(requests.video.paces_at(27_077_714, 10).1, Some(60_000_000));
+
+		requests.handle(SET_BITRATE_MESSAGE, &20_000_u32.to_le_bytes());
+		let encoder_bps = next_bitrate(&mut changes).unwrap();
+		assert_eq!(encoder_bps, 13_506_285);
+		requests.poll(now);
+		// 13.5 Mb/s with 40% FEC and a quarter more is 23.6 Mb/s.
+		assert_eq!(
+			requests.video.paces_at(encoder_bps, 10),
+			(40, Some(30_000_000), Some(23_635_998))
+		);
+	}
+
+	/// The blocks that the TV lost on 2026-12-27, all sent with 40% FEC.
+	#[test]
+	fn losses_beyond_the_hosts_parity_do_not_add_traffic() {
+		let (mut requests, mut changes) = requests_with(FecPolicy::Reported(40));
+		requests.video.set_reports_blocks(true);
+		let start = Instant::now();
+		for (data, received_data, received_parity) in [(33, 16, 7), (30, 21, 8), (24, 11, 1), (122, 60, 9)] {
+			let parity = (data * 40_u16).div_ceil(100);
+			let mut body = 7u32.to_be_bytes().to_vec();
+			let missing = data + parity - received_data - received_parity;
+			for value in [900, 850, missing, data, parity, received_data, received_parity] {
+				body.extend_from_slice(&value.to_be_bytes());
+			}
+			body.extend_from_slice(&[40, 0, 1]);
+			assert!(requests.handle(FEC_STATUS_MESSAGE, &body));
+			assert_eq!(last_plan(&mut changes), None);
+			assert_eq!(requests.rate.plan().fec_percent, 40);
+		}
+		// They do not hold the share up either; data and parity together stay the same.
+		watch(&mut requests, start, 120);
+		assert_eq!(requests.rate.plan().fec_percent, 10);
+		let sent = |encoder_bps: u32, fec: u32| u64::from(encoder_bps) * u64::from(100 + fec) / 100;
+		let lowest_share = last_plan(&mut changes).unwrap();
+		assert!(sent(lowest_share, 10).abs_diff(sent(27_077_714, 40)) < 1000);
+	}
+
+	#[test]
 	fn silence_of_a_client_without_reports_or_away_keeps_the_parity() {
 		let (mut requests, mut changes) = requests_with(FecPolicy::Reported(40));
 		let start = Instant::now();
