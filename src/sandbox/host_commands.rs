@@ -222,7 +222,10 @@ mod tests {
 	fn commands(dir: &std::path::Path) -> HostCommands {
 		HostCommands {
 			name: "test".into(),
-			envs: vec![format!("TEST_DIR={}", dir.display()), "PATH=/usr/bin:/bin".into()],
+			envs: vec![
+				format!("TEST_DIR={}", dir.display()),
+				format!("PATH={}", std::env::var("PATH").unwrap()),
+			],
 			working_directory: dir.to_path_buf(),
 			stdout: None,
 			stderr: None,
