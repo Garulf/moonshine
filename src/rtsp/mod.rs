@@ -25,7 +25,6 @@ use crate::session::stream::audio::microphone_stream;
 use crate::session::stream::audio::{OPUS_HIGH_SURROUND714, OPUS_SURROUND714};
 use crate::session::stream::client_ids::ClientIds;
 use crate::session::stream::control::ControlStreamConfig;
-use crate::session::stream::video::VideoDynamicRange;
 use crate::session::stream::video::VideoFormat;
 use crate::session::stream::video::VideoStreamConfig;
 use crate::session::stream::video::VideoStreamContext;
@@ -235,6 +234,11 @@ impl RtspServer {
 
 		// Not part of GameStream: the client may send `SET_BITRATE_MESSAGE` control messages.
 		result.push_str("a=x-ow-video.liveBitrate:1\n");
+		// SDR in 10 bits, for a client that asks with `x-ow-video[0].sdrTenBit:1`.
+		let sdr_ten_bit = crate::extensions::sdr_ten_bit_codecs(self.supported_codecs);
+		if sdr_ten_bit != 0 {
+			result.push_str(&format!("a=x-ow-video.sdrTenBit:{sdr_ten_bit}\n"));
+		}
 		result.push_str(&crate::extensions::describe_lines(
 			extensions,
 			&crate::extensions::HostOffers {
@@ -414,6 +418,17 @@ impl RtspServer {
 		let launch = self.session_manager.get_session_context().await.ok().flatten();
 		let streams = Announce::parse(&sdp_session)
 			.and_then(|announce| announce.negotiate(&self.video_config, link, launch.as_ref()));
+		let streams = streams.map(|mut streams| {
+			let video = &mut streams.video;
+			if video.sdr_ten_bit && !crate::extensions::offers_sdr_ten_bit(self.supported_codecs, video.video_format) {
+				tracing::warn!(
+					"This GPU does not encode {:?} in 10 bits, encoding SDR in 8 bits.",
+					video.video_format
+				);
+				video.sdr_ten_bit = false;
+			}
+			streams
+		});
 		let streams = match streams {
 			Ok(streams) if self.packed_444_fits(&streams.video).await => streams,
 			Ok(_) => {
@@ -451,7 +466,7 @@ impl RtspServer {
 		}
 		let gpu = self.gpu.clone();
 		let (format, width, height) = (video.video_format, video.width, video.height);
-		let ten_bit = video.dynamic_range == VideoDynamicRange::Hdr;
+		let ten_bit = video.ten_bit();
 		let fits = tokio::task::spawn_blocking(move || packed_444_fits(&gpu, format, ten_bit, width, height)).await;
 		let fits = matches!(fits, Ok(true));
 		if !fits {

@@ -575,6 +575,9 @@ pub struct VideoStreamContext {
 	/// Dynamic range of the video stream.
 	pub dynamic_range: VideoDynamicRange,
 
+	/// Whether the client asked for SDR in 10 bits (`x-ow-video[0].sdrTenBit:1`).
+	pub sdr_ten_bit: bool,
+
 	/// What an HDR stream is (Nightjar's `x-rl-video[0].hdrFormat`).
 	pub hdr_format: crate::extensions::HdrFormat,
 
@@ -651,6 +654,11 @@ pub struct VideoStreamContext {
 }
 
 impl VideoStreamContext {
+	/// Whether the stream has 10 bits for each sample: HDR always, SDR for a client that asked for it.
+	pub(crate) fn ten_bit(&self) -> bool {
+		self.dynamic_range == VideoDynamicRange::Hdr || self.sdr_ten_bit
+	}
+
 	/// How the share of video FEC is chosen.
 	pub(crate) fn fec_policy(&self, config: &VideoStreamConfig) -> rate_control::FecPolicy {
 		use client_fec::FecChoice;

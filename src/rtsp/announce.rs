@@ -37,6 +37,7 @@ pub(super) struct Announce {
 	video_qos: bool,
 	video_format: VideoFormat,
 	dynamic_range: VideoDynamicRange,
+	sdr_ten_bit: bool,
 	/// The HDR format a Nightjar client picked from `x-rl-video.hdrFormats`.
 	hdr_format: u8,
 	/// Record framing lets a PyroWave frame with lost packets still be shown.
@@ -117,6 +118,7 @@ impl Announce {
 			video_qos: required::<String>(sdp, "x-nv-vqos[0].qosTrafficType")? != "0",
 			video_format,
 			dynamic_range: VideoDynamicRange::try_from(number("x-nv-video[0].dynamicRangeMode")).unwrap_or_default(),
+			sdr_ten_bit: number("x-ow-video[0].sdrTenBit") == 1,
 			hdr_format: optional(sdp, "x-rl-video[0].hdrFormat").unwrap_or(0),
 			pyrowave_records: number("x-ss-video[0].pyrowaveFeatures") & 1 != 0,
 			capture_timing: number("x-ml-video.captureTiming") == 1,
@@ -199,6 +201,7 @@ impl Announce {
 			qos: self.video_qos,
 			video_format: self.video_format,
 			dynamic_range,
+			sdr_ten_bit: self.sdr_ten_bit(),
 			hdr_format,
 			hdr10_plus,
 			packed_444,
@@ -290,6 +293,14 @@ impl Announce {
 		(self.dynamic_range, format)
 	}
 
+	/// Whether the stream is SDR in 10 bits, which HEVC and AV1 carry in 4:2:0.
+	fn sdr_ten_bit(&self) -> bool {
+		self.sdr_ten_bit
+			&& self.dynamic_range == VideoDynamicRange::Sdr
+			&& self.chroma_sampling == VideoChromaSampling::Yuv420
+			&& matches!(self.video_format, VideoFormat::Hevc | VideoFormat::Av1)
+	}
+
 	/// Whether the stream is packed 4:4:4, which has one version. A refusal that names it lets the
 	/// client tell why.
 	fn packed_444(&self, hdr_format: HdrFormat) -> Result<bool, Refusal> {
@@ -347,6 +358,12 @@ impl Announce {
 		let (video, audio, ciphers) = (&streams.video, &streams.audio, &streams.ciphers);
 		if video.fec_gf16 {
 			tracing::info!("Client asks for GF(2^16) video FEC.");
+		}
+		if self.sdr_ten_bit {
+			tracing::info!(
+				"Client asks for SDR in 10 bits, encoding {} bits.",
+				if video.ten_bit() { 10 } else { 8 }
+			);
 		}
 		if video.packed_444 {
 			tracing::info!("Client asks for packed 4:4:4 in {:?}.", video.video_format);
@@ -499,6 +516,32 @@ mod tests {
 		assert!(video.qos && !audio.qos);
 		assert_eq!(audio.packet_duration_ms, 5);
 		assert_eq!(audio.audio_config.channels, AudioChannels::Stereo);
+	}
+
+	#[test]
+	fn a_client_can_ask_for_sdr_in_10_bits() {
+		const ASKS: (&str, &str) = ("x-ow-video[0].sdrTenBit", "1");
+		const AV1: (&str, &str) = ("x-nv-vqos[0].bitStreamFormat", "2");
+		for changes in [vec![ASKS], vec![ASKS, AV1]] {
+			let video = streams(&changes).unwrap().video;
+			assert!(video.sdr_ten_bit && video.ten_bit(), "{changes:?}");
+			assert_eq!(video.dynamic_range, VideoDynamicRange::Sdr, "{changes:?}");
+		}
+		for changes in [
+			vec![],
+			vec![AV1],
+			vec![("x-ow-video[0].sdrTenBit", "0")],
+			vec![ASKS, ("x-nv-vqos[0].bitStreamFormat", "0")],
+			vec![ASKS, ("x-nv-vqos[0].bitStreamFormat", "3")],
+			vec![ASKS, ("x-ss-video[0].chromaSamplingType", "1")],
+		] {
+			let video = streams(&changes).unwrap().video;
+			assert!(!video.sdr_ten_bit && !video.ten_bit(), "{changes:?}");
+		}
+		// HDR stays HDR, whatever else the client asks for.
+		let video = streams(&[ASKS, ("x-nv-video[0].dynamicRangeMode", "1")]).unwrap().video;
+		assert_eq!(video.dynamic_range, VideoDynamicRange::Hdr);
+		assert!(!video.sdr_ten_bit && video.ten_bit());
 	}
 
 	#[test]

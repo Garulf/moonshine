@@ -372,7 +372,7 @@ impl LaunchedSession {
 		let video_format = video_ctx.video_format;
 		let capture_timing = video_ctx.capture_timing;
 		let audio_layout = audio_ctx.audio_config.stream_config.clone();
-		let ten_bit = video_ctx.dynamic_range == crate::session::stream::video::VideoDynamicRange::Hdr;
+		let ten_bit = video_ctx.ten_bit();
 		let resume = ResumeState::new(video_ctx.clone(), audio_ctx.clone());
 		let dvr = video_ctx.dvr.as_ref().and_then(|tap| tap.dvr());
 

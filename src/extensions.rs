@@ -327,6 +327,26 @@ pub fn packed444_modes(codecs: u32) -> u8 {
 	.fold(0, |modes, (_, mode)| modes | mode)
 }
 
+/// The codecs that carry SDR in 10 bits on this GPU (`codecs`, as in `ServerCodecModeSupport`), in
+/// `a=x-ow-video.sdrTenBit`: 1 for HEVC and 2 for AV1.
+pub fn sdr_ten_bit_codecs(codecs: u32) -> u8 {
+	use crate::healthcheck::{CODEC_AV1_MAIN10, CODEC_HEVC_MAIN10};
+	[(CODEC_HEVC_MAIN10, 1), (CODEC_AV1_MAIN10, 2)]
+		.into_iter()
+		.filter(|(codec, _)| codecs & codec != 0)
+		.fold(0, |offered, (_, bit)| offered | bit)
+}
+
+/// Whether the host offered SDR in 10 bits for `format`.
+pub fn offers_sdr_ten_bit(codecs: u32, format: VideoFormat) -> bool {
+	let bit = match format {
+		VideoFormat::Hevc => 1,
+		VideoFormat::Av1 => 2,
+		VideoFormat::H264 | VideoFormat::PyroWave => 0,
+	};
+	sdr_ten_bit_codecs(codecs) & bit != 0
+}
+
 /// Control message types the host accepts from any client, in `a=x-rl-control`.
 const CONTROL_IDS: &[u16] = &[
 	RECONFIGURE_MESSAGE,
@@ -549,6 +569,18 @@ mod tests {
 		dynamic_hdr: false,
 		packed444_modes: 0,
 	};
+
+	#[test]
+	fn sdr_in_10_bits_is_offered_for_the_codecs_that_the_gpu_encodes() {
+		use crate::healthcheck::{CODEC_AV1_MAIN8, CODEC_AV1_MAIN10, CODEC_H264, CODEC_HEVC, CODEC_HEVC_MAIN10};
+		let eight = CODEC_H264 | CODEC_HEVC | CODEC_AV1_MAIN8;
+		assert_eq!(super::sdr_ten_bit_codecs(eight), 0);
+		assert_eq!(super::sdr_ten_bit_codecs(eight | CODEC_HEVC_MAIN10), 1);
+		assert_eq!(super::sdr_ten_bit_codecs(eight | CODEC_AV1_MAIN10), 2);
+		assert_eq!(super::sdr_ten_bit_codecs(CODEC_HEVC_MAIN10 | CODEC_AV1_MAIN10), 3);
+		assert!(super::offers_sdr_ten_bit(CODEC_HEVC_MAIN10, VideoFormat::Hevc));
+		assert!(!super::offers_sdr_ten_bit(CODEC_HEVC_MAIN10, VideoFormat::Av1));
+	}
 
 	#[test]
 	fn gamepad_choices_are_rubylights_profiles() {

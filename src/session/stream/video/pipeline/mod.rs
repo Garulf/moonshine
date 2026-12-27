@@ -1011,10 +1011,10 @@ impl VideoPipelineInner {
 			VideoChromaSampling::Yuv444 => ChromaFormat::Yuv444,
 		};
 
-		// Convert bit depth based on dynamic range.
-		let bit_depth = match ctx.dynamic_range {
-			VideoDynamicRange::Sdr => pixelforge::BitDepth::Eight,
-			VideoDynamicRange::Hdr => pixelforge::BitDepth::Ten,
+		let bit_depth = if ctx.ten_bit() {
+			pixelforge::BitDepth::Ten
+		} else {
+			pixelforge::BitDepth::Eight
 		};
 
 		// The stream's colour, and the RGB frames the compositor hands over. The

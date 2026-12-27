@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Give the picture the bits of the error correction while a client that reports lost packets (Moonlight) loses none. The share goes from `fec_percentage` down to 10%, and up again at once when packets get lost. Set `adaptive_fec = false` in `[stream.video]` to keep it.
 - Choose how much time the encoder takes for a better picture at the same bitrate, with `quality_level` in `[stream.video]`.
 - Let a stream send less instead of giving the picture the bits of the error correction, with `spare_fec_to_picture = false` in `[stream.video]`.
+- Encode SDR in 10 bits for a client that asks for it, in HEVC and AV1. The description of the stream says so with `x-ow-video.sdrTenBit`, and the client asks with `x-ow-video[0].sdrTenBit:1`. Nothing changes for other clients.
 
 ### Changed
 

@@ -235,7 +235,7 @@ impl ActiveSession {
 		if !decodable.contains(&self.video_format) {
 			return Err(format!(
 				"The session streams {}{:?}, which this browser cannot decode. Stop the session and start it from the browser.",
-				if self.ten_bit { "10-bit HDR " } else { "" },
+				if self.ten_bit { "10-bit " } else { "" },
 				self.video_format
 			));
 		}

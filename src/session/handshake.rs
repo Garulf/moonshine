@@ -192,6 +192,8 @@ impl ResumeState {
 					running.dynamic_range, video.dynamic_range
 				)
 			}),
+			(running.sdr_ten_bit != video.sdr_ten_bit)
+				.then(|| format!("10-bit SDR {} (asked: {})", running.sdr_ten_bit, video.sdr_ten_bit)),
 			// Dolby Vision and HDR10+ are HDR10 for a client that does not know them.
 			(running.hdr_format != video.hdr_format
 				&& (running.hdr_format, video.hdr_format) != (HdrFormat::DolbyVision, HdrFormat::Pq))
@@ -481,6 +483,23 @@ mod tests {
 			resume.announce(&video, &audio),
 			Err(ResumeAnnounceError::NoStagedResume)
 		);
+	}
+
+	#[test]
+	fn a_client_does_not_resume_a_stream_of_another_bit_depth() {
+		let (video, audio) = stream_contexts(VideoFormat::Hevc);
+		let ten_bit = VideoStreamContext {
+			sdr_ten_bit: true,
+			..video.clone()
+		};
+		for (running, asked) in [(&video, &ten_bit), (&ten_bit, &video)] {
+			let mut resume = ResumeState::new(running.clone(), audio.clone());
+			resume.stage(keys(1));
+			assert!(matches!(
+				resume.announce(asked, &audio),
+				Err(ResumeAnnounceError::Mismatch(msg)) if msg.contains("10-bit SDR")
+			));
+		}
 	}
 
 	#[test]
