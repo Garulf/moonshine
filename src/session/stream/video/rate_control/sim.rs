@@ -304,6 +304,7 @@ pub(super) fn budget(ceiling_kbps: u32) -> Budget {
 		peak_encoder_bps: video_bitrate_within(ceiling_kbps as usize * 1000, 10, audio_bps),
 		audio_bps: Some(audio_bps),
 		launch_fec_percent: 10,
+		spare_fec_to_picture: true,
 	}
 }
 
@@ -499,6 +500,7 @@ fn a_query_gives_the_bitrate_in_the_clients_unit() {
 		peak_encoder_bps: 15_000_000,
 		audio_bps: Some(128_000),
 		launch_fec_percent: 20,
+		spare_fec_to_picture: true,
 	};
 	let mut controller = RateController::new(
 		RateConfig {
@@ -587,4 +589,28 @@ fn a_decrease_always_lowers_the_estimate() {
 	// A quiet stream with little loss keeps most of its estimate, but still lowers it.
 	let (target, _) = decrease_target(&observation(None, Some(1e6)), estimate, 0.95 * estimate);
 	assert_eq!(target, 0.95 * estimate);
+}
+
+#[test]
+fn spare_parity_can_leave_the_link_instead() {
+	let to_picture = Budget {
+		launch_kbps: 40_000,
+		peak_encoder_bps: video_bitrate_within(40_000_000, 10, 96_000),
+		audio_bps: Some(96_000),
+		launch_fec_percent: 40,
+		spare_fec_to_picture: true,
+	};
+	let to_link = Budget {
+		spare_fec_to_picture: false,
+		..to_picture
+	};
+	let sent = |budget: Budget, kbps, fec: u8| budget.encoder_bps(kbps, fec) * (1.0 + f64::from(fec) / 100.0);
+	for kbps in [40_000, 20_000] {
+		let picture = to_link.encoder_bps(kbps, 40);
+		assert_eq!(picture, to_picture.encoder_bps(kbps, 40));
+		// The picture keeps its bits, and the stream sends a fifth less.
+		assert_eq!(to_link.encoder_bps(kbps, 10), picture);
+		assert!((sent(to_link, kbps, 10) / sent(to_link, kbps, 40) - 1.1 / 1.4).abs() < 1e-9);
+		assert!((sent(to_picture, kbps, 10) / sent(to_picture, kbps, 40) - 1.0).abs() < 0.001);
+	}
 }

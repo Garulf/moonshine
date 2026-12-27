@@ -531,6 +531,21 @@ The picture also shares the client's bitrate with the packets that repair lost o
 Moonlight reports the packets that it misses. While it misses none, Moonshine lowers their share step by step to 10%, and the picture gets the rest. When packets get lost, the share goes up again at once.
 Set `adaptive_fec = false` to keep the share at `fec_percentage`. For Moonlight, `fec_percentage` is otherwise the share at the start and the highest one.
 
+### Send less on a network that loses packets
+
+#### How to
+
+Keep the picture as it is with `fec_percentage`, and send less while few packets get lost:
+
+```toml
+[stream.video]
+spare_fec_to_picture = false
+```
+
+#### Details
+
+Without this, the picture gets the bits that the repair packets no longer need, and the stream stays at the client's bitrate.
+
 ## Troubleshooting and tools
 
 ### Debug a failing application

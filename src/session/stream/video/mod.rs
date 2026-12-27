@@ -88,6 +88,12 @@ pub struct VideoStreamConfig {
 	#[serde(default = "default_adaptive_fec")]
 	pub adaptive_fec: bool,
 
+	/// Whether the picture gets the bits that `adaptive_fec` takes from the parity packets. With
+	/// `false`, the picture stays as it is with `fec_percentage`, and the stream sends less: for
+	/// links that lose more packets the more they carry, such as Wi-Fi.
+	#[serde(default = "default_spare_fec_to_picture")]
+	pub spare_fec_to_picture: bool,
+
 	/// Rate at which video packets are sent, in megabits per second.
 	///
 	/// `0` sends each frame as fast as the client's link allows, or as the
@@ -177,6 +183,10 @@ fn default_adaptive_fec() -> bool {
 	true
 }
 
+fn default_spare_fec_to_picture() -> bool {
+	true
+}
+
 /// How the encoder holds the stream to its bitrate. Either way, no frame goes
 /// over the per-frame budget (bitrate / frame rate, rounded up to a whole
 /// millisecond of the bitrate).
@@ -234,6 +244,7 @@ impl Default for VideoStreamConfig {
 			port: 47998,
 			fec_percentage: 20,
 			adaptive_fec: true,
+			spare_fec_to_picture: true,
 			send_rate_mbps: 0,
 			encrypt: false,
 			log_frame_spikes: false,
@@ -659,12 +670,13 @@ impl VideoStreamContext {
 	}
 
 	/// How the client's bitrate maps to the encoder's, with `fec_percent` FEC at launch.
-	pub(crate) fn budget(&self, fec_percent: u8) -> rate_control::Budget {
+	pub(crate) fn budget(&self, config: &VideoStreamConfig, fec_percent: u8) -> rate_control::Budget {
 		rate_control::Budget {
 			launch_kbps: self.launch_bitrate_kbps,
 			peak_encoder_bps: self.bitrate,
 			audio_bps: self.audio_bitrate,
 			launch_fec_percent: fec_percent,
+			spare_fec_to_picture: config.spare_fec_to_picture,
 		}
 	}
 
@@ -675,7 +687,7 @@ impl VideoStreamContext {
 		if percent == fec.least_percent() {
 			return self.bitrate;
 		}
-		self.budget(percent)
+		self.budget(config, percent)
 			.encoder_bps(self.launch_bitrate_kbps, percent)
 			.round() as usize
 	}
@@ -1106,7 +1118,7 @@ impl VideoPort {
 			tracing::info!("Sending video packets at {} kb/s.", rate / 1_000);
 		}
 		let rate_config = rate_control::RateConfig {
-			budget: context.budget(fec_percent),
+			budget: context.budget(&config, fec_percent),
 			fec,
 			adaptive: config.adaptive_bitrate,
 			audio_repeat_bps: context.audio_repeat_bps,
@@ -1420,7 +1432,7 @@ impl VideoStreamHandle {
 			live: Arc::default(),
 			keep_awake: watch::channel(None).0,
 			rate_config: rate_control::RateConfig {
-				budget: context.budget(fec.launch_percent()),
+				budget: context.budget(&VideoStreamConfig::default(), fec.launch_percent()),
 				fec,
 				adaptive: false,
 				audio_repeat_bps: None,
@@ -1641,6 +1653,15 @@ mod tests {
 				);
 			}
 		}
+	}
+
+	#[test]
+	fn spare_fec_goes_to_the_picture_by_default() {
+		let read = |text: &str| toml::from_str::<crate::config::Config>(text).unwrap().stream.video;
+		let default = read("[stream.video]\nfec_percentage = 40\n");
+		assert!(default.spare_fec_to_picture);
+		let set = read("[stream.video]\nspare_fec_to_picture = false\n");
+		assert!(!set.spare_fec_to_picture);
 	}
 
 	fn config(max_packet_size: usize) -> VideoStreamConfig {

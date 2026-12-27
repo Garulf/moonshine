@@ -95,6 +95,8 @@ pub(crate) struct Budget {
 	pub audio_bps: Option<usize>,
 	/// The share of video FEC at launch, in percent of the data.
 	pub launch_fec_percent: u8,
+	/// Whether the encoder gets the bits of a FEC share below the launch's.
+	pub spare_fec_to_picture: bool,
 }
 
 impl Budget {
@@ -110,6 +112,11 @@ impl Budget {
 
 	/// The encoder's bitrate for a client bitrate of `kbps`, with `fec_percent` FEC.
 	pub fn encoder_bps(&self, kbps: u32, fec_percent: u8) -> f64 {
+		let fec_percent = if self.spare_fec_to_picture {
+			fec_percent
+		} else {
+			fec_percent.max(self.launch_fec_percent)
+		};
 		(self.wire_bps(kbps) * PAYLOAD_SHARE / (1.0 + f64::from(fec_percent) / 100.0)).min(self.peak_encoder_bps as f64)
 	}
 }
