@@ -72,6 +72,8 @@ pub(crate) struct Extensions {
 	cursor: CursorShapes,
 	/// The frame timing, while the client's reports allow it.
 	phase_lock: Option<PhaseLock>,
+	/// Whether the log says how the client's phase reports were taken.
+	phase_logged: bool,
 	/// The keymap follows the client's keyboard layout.
 	keyboard_layout: bool,
 	/// Text field notices.
@@ -107,6 +109,7 @@ impl Extensions {
 			commands: crate::server_commands::Runner::new(commands),
 			cursor: CursorShapes::new(),
 			phase_lock: None,
+			phase_logged: false,
 			keyboard_layout: false,
 			text_fields: TextFieldNotices::new(),
 			display: hdr_display.map(|launch| DisplayState {
@@ -195,6 +198,7 @@ impl Extensions {
 		if self.phase_lock.take().is_some() {
 			self.compositor.set_pacing(ferriscope::FramePacing::default());
 		}
+		self.phase_logged = false;
 		if self.text_fields.on() {
 			self.text_fields.set(false);
 			self.compositor.set_text_field_reports(false);
@@ -287,7 +291,19 @@ impl Extensions {
 		};
 		let rate_millihz = self.compositor.rate_millihz();
 		let lock = self.phase_lock.get_or_insert_with(PhaseLock::new);
-		match lock.update(&report, rate_millihz) {
+		let pacing = lock.update(&report, rate_millihz);
+		if !std::mem::replace(&mut self.phase_logged, true) {
+			tracing::info!(
+				"The client reports when it shows frames (refresh {} ns, stream {rate_millihz} mHz): phase lock {}.",
+				report.period_ns,
+				if pacing.is_some() {
+					"on"
+				} else {
+					"off, the rates do not fit"
+				}
+			);
+		}
+		match pacing {
 			Some(pacing) => {
 				tracing::trace!("Phase report {report:?} gives {pacing:?}.");
 				self.compositor.set_pacing(pacing);
