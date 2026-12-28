@@ -1,6 +1,10 @@
 [workspace]
 members = [".", "fec", "tools", "ui"]
+exclude = ["vendor/pixelforge"]
 resolver = "2"
+
+[patch.crates-io]
+pixelforge = { path = "vendor/pixelforge" }
 
 [workspace.package]
 version = "0.23.0"

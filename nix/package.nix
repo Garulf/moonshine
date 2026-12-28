@@ -38,6 +38,7 @@ let
       ../ui
       ../assets
       ../dist
+      ../vendor
     ];
   };
 

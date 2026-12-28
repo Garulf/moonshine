@@ -3078,8 +3078,6 @@ dependencies = [
 [[package]]
 name = "pixelforge"
 version = "0.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd3bcb6a49fc0724b11f221d653a69f7093e4327441ac46052190bf89b7dcb39"
 dependencies = [
  "futures-channel",
  "futures-core",
