@@ -400,6 +400,15 @@ impl Encoder {
         }
     }
 
+    /// The size of the input images: the picture and its padding.
+    pub(crate) fn coded_extent(&self) -> vk::Extent2D {
+        let common = self.inner.common();
+        vk::Extent2D {
+            width: common.aligned_width,
+            height: common.aligned_height,
+        }
+    }
+
     /// Run the colour converter into the slot's input image, then encode it.
     pub(crate) fn convert_and_encode(
         &mut self,
@@ -410,12 +419,19 @@ impl Encoder {
         // This waits until the slot is free, so the conversion never writes
         // into an image that an earlier encode still reads.
         let target = self.inner.input_image();
+        let coded = self.coded_extent();
         let converter = self
             .converter
             .as_mut()
             .expect("a shader conversion has a converter");
-        let converted =
-            converter.convert_with(image, ownership, target, &sync.waits, &sync.release_signals)?;
+        let converted = converter.convert_with(
+            image,
+            ownership,
+            target,
+            coded,
+            &sync.waits,
+            &sync.release_signals,
+        )?;
         let mut future = self.inner.encode_frame(
             FrameInput::InPlace,
             FrameSync {

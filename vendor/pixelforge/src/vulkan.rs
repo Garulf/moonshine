@@ -1076,6 +1076,22 @@ impl VideoContext {
         self.inner.transfer_queue_family
     }
 
+    /// Whether the transfer queue copies any part of an image. A dedicated
+    /// transfer engine may only copy blocks of texels.
+    pub(crate) fn transfer_queue_copies_single_rows(&self) -> bool {
+        let families = unsafe {
+            self.inner
+                .instance
+                .get_physical_device_queue_family_properties(self.inner.physical_device)
+        };
+        families
+            .get(self.inner.transfer_queue_family as usize)
+            .is_some_and(|family| {
+                let unit = family.min_image_transfer_granularity;
+                (unit.width, unit.height) == (1, 1)
+            })
+    }
+
     /// Get the transfer queue.
     pub fn transfer_queue(&self) -> vk::Queue {
         self.inner.transfer_queue

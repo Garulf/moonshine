@@ -546,6 +546,7 @@ pub mod decoder;
 pub mod encoder;
 pub mod error;
 pub mod image;
+pub(crate) mod padding;
 #[cfg(feature = "pyrowave")]
 pub mod pyrowave;
 pub mod sync;

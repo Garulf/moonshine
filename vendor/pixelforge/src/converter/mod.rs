@@ -11,6 +11,7 @@ mod pipeline;
 use crate::encoder::ColorDescription;
 use crate::encoder::input::SourceOwnership;
 use crate::error::{PixelForgeError, Result};
+use crate::padding;
 use crate::sync::TimelinePoint;
 use crate::video::TimelineChain;
 use crate::vulkan::VideoContext;
@@ -183,6 +184,19 @@ pub(crate) enum OutputFormat {
 }
 
 impl OutputFormat {
+    /// The bytes of one texel of a plane in the converter's buffer.
+    fn texel_size(&self, plane: vk::ImageAspectFlags) -> u64 {
+        let samples = match self {
+            OutputFormat::I420 => 1,
+            _ if plane == vk::ImageAspectFlags::PLANE_0 => 1,
+            _ => 2,
+        };
+        match self {
+            OutputFormat::P010 | OutputFormat::YUV444P10 => samples * 2,
+            _ => samples,
+        }
+    }
+
     /// Calculate output size in bytes for given dimensions.
     ///
     /// The returned size is always a multiple of 4, since the compute shader writes
@@ -370,11 +384,50 @@ impl ColorConverterConfig {
     }
 }
 
+/// The copies that repeat the picture's edge in the padding of an image of the
+/// size `coded`, for the copies of the whole `planes` out of the converter's
+/// buffer.
+fn padding_regions(
+    planes: &[vk::BufferImageCopy],
+    config: &ColorConverterConfig,
+    coded: vk::Extent2D,
+) -> Vec<vk::BufferImageCopy> {
+    let picture = (config.width, config.height);
+    let mut regions = Vec::new();
+    for plane in planes {
+        let size = (plane.image_extent.width, plane.image_extent.height);
+        let texel = config
+            .output_format
+            .texel_size(plane.image_subresource.aspect_mask);
+        let coded = padding::coded_plane(size, picture, (coded.width, coded.height));
+        regions.extend(padding::edge_copies(size, coded).into_iter().map(|copy| {
+            let texels = u64::from(copy.from.1) * u64::from(size.0) + u64::from(copy.from.0);
+            vk::BufferImageCopy {
+                buffer_offset: plane.buffer_offset + texels * texel,
+                buffer_row_length: size.0,
+                image_offset: vk::Offset3D {
+                    x: copy.to.0 as i32,
+                    y: copy.to.1 as i32,
+                    z: 0,
+                },
+                image_extent: vk::Extent3D {
+                    width: copy.size.0,
+                    height: copy.size.1,
+                    depth: 1,
+                },
+                ..*plane
+            }
+        }));
+    }
+    regions
+}
+
 /// Where a conversion writes its YUV.
 #[derive(Clone, Copy)]
 enum Target {
-    /// An encoder's multi-planar input image, left in `VIDEO_ENCODE_SRC_KHR`.
-    Video(vk::Image),
+    /// An encoder's multi-planar input image and its size, left in
+    /// `VIDEO_ENCODE_SRC_KHR`.
+    Video(vk::Image, vk::Extent2D),
     /// A luma image and an interleaved chroma image, in `GENERAL`.
     #[cfg(feature = "pyrowave")]
     Planes { luma: vk::Image, chroma: vk::Image },
@@ -494,11 +547,13 @@ impl ColorConverter {
     ///
     /// For multi-planar formats like NV12, I420, and YUV444, we need separate.
     /// copy regions for each plane with the appropriate aspect mask.
-    fn build_buffer_to_image_copy_regions(&self) -> Vec<vk::BufferImageCopy> {
-        match self.config.output_format {
+    fn build_buffer_to_image_copy_regions(
+        config: &ColorConverterConfig,
+    ) -> Vec<vk::BufferImageCopy> {
+        match config.output_format {
             OutputFormat::NV12 => {
                 // NV12: Y plane (PLANE_0) followed by interleaved UV plane (PLANE_1)
-                let y_size = (self.config.width * self.config.height) as u64;
+                let y_size = (config.width * config.height) as u64;
                 vec![
                     // Y plane.
                     vk::BufferImageCopy {
@@ -513,8 +568,8 @@ impl ColorConverter {
                         },
                         image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
                         image_extent: vk::Extent3D {
-                            width: self.config.width,
-                            height: self.config.height,
+                            width: config.width,
+                            height: config.height,
                             depth: 1,
                         },
                     },
@@ -531,8 +586,8 @@ impl ColorConverter {
                         },
                         image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
                         image_extent: vk::Extent3D {
-                            width: self.config.width / 2,
-                            height: self.config.height / 2,
+                            width: config.width / 2,
+                            height: config.height / 2,
                             depth: 1,
                         },
                     },
@@ -540,7 +595,7 @@ impl ColorConverter {
             }
             OutputFormat::I420 => {
                 // I420: Y plane, U plane, V plane (all separate)
-                let y_size = (self.config.width * self.config.height) as u64;
+                let y_size = (config.width * config.height) as u64;
                 let uv_size = y_size / 4;
                 vec![
                     // Y plane.
@@ -556,8 +611,8 @@ impl ColorConverter {
                         },
                         image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
                         image_extent: vk::Extent3D {
-                            width: self.config.width,
-                            height: self.config.height,
+                            width: config.width,
+                            height: config.height,
                             depth: 1,
                         },
                     },
@@ -574,8 +629,8 @@ impl ColorConverter {
                         },
                         image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
                         image_extent: vk::Extent3D {
-                            width: self.config.width / 2,
-                            height: self.config.height / 2,
+                            width: config.width / 2,
+                            height: config.height / 2,
                             depth: 1,
                         },
                     },
@@ -592,8 +647,8 @@ impl ColorConverter {
                         },
                         image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
                         image_extent: vk::Extent3D {
-                            width: self.config.width / 2,
-                            height: self.config.height / 2,
+                            width: config.width / 2,
+                            height: config.height / 2,
                             depth: 1,
                         },
                     },
@@ -602,8 +657,7 @@ impl ColorConverter {
             OutputFormat::YUV444 => {
                 // YUV444 8-bit 2-plane: Y plane at full resolution, UV interleaved at full resolution.
                 // Align Y plane size to 4 bytes for VkBufferImageCopy::bufferOffset compliance.
-                let y_size =
-                    crate::align4((self.config.width * self.config.height) as usize) as u64;
+                let y_size = crate::align4((config.width * config.height) as usize) as u64;
                 vec![
                     // Y plane.
                     vk::BufferImageCopy {
@@ -618,8 +672,8 @@ impl ColorConverter {
                         },
                         image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
                         image_extent: vk::Extent3D {
-                            width: self.config.width,
-                            height: self.config.height,
+                            width: config.width,
+                            height: config.height,
                             depth: 1,
                         },
                     },
@@ -636,8 +690,8 @@ impl ColorConverter {
                         },
                         image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
                         image_extent: vk::Extent3D {
-                            width: self.config.width,
-                            height: self.config.height,
+                            width: config.width,
+                            height: config.height,
                             depth: 1,
                         },
                     },
@@ -647,7 +701,7 @@ impl ColorConverter {
                 // P010: 10-bit NV12 with 16-bit samples.
                 // Y plane: full resolution, 2 bytes per sample.
                 // UV plane: half resolution, interleaved, 2 bytes per component.
-                let y_size = (self.config.width * self.config.height * 2) as u64;
+                let y_size = (config.width * config.height * 2) as u64;
                 vec![
                     // Y plane (16-bit samples).
                     vk::BufferImageCopy {
@@ -662,8 +716,8 @@ impl ColorConverter {
                         },
                         image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
                         image_extent: vk::Extent3D {
-                            width: self.config.width,
-                            height: self.config.height,
+                            width: config.width,
+                            height: config.height,
                             depth: 1,
                         },
                     },
@@ -680,8 +734,8 @@ impl ColorConverter {
                         },
                         image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
                         image_extent: vk::Extent3D {
-                            width: self.config.width / 2,
-                            height: self.config.height / 2,
+                            width: config.width / 2,
+                            height: config.height / 2,
                             depth: 1,
                         },
                     },
@@ -690,8 +744,7 @@ impl ColorConverter {
             OutputFormat::YUV444P10 => {
                 // YUV444 10-bit: 2-plane format (Y plane, UV interleaved).
                 // Align Y plane size to 4 bytes for VkBufferImageCopy::bufferOffset compliance.
-                let y_size =
-                    crate::align4((self.config.width * self.config.height * 2) as usize) as u64;
+                let y_size = crate::align4((config.width * config.height * 2) as usize) as u64;
                 vec![
                     // Y plane (16-bit samples).
                     vk::BufferImageCopy {
@@ -706,8 +759,8 @@ impl ColorConverter {
                         },
                         image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
                         image_extent: vk::Extent3D {
-                            width: self.config.width,
-                            height: self.config.height,
+                            width: config.width,
+                            height: config.height,
                             depth: 1,
                         },
                     },
@@ -724,8 +777,8 @@ impl ColorConverter {
                         },
                         image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
                         image_extent: vk::Extent3D {
-                            width: self.config.width,
-                            height: self.config.height,
+                            width: config.width,
+                            height: config.height,
                             depth: 1,
                         },
                     },
@@ -734,8 +787,9 @@ impl ColorConverter {
         }
     }
 
-    /// Convert `src_image` into `target_image`, the encoder's input image,
-    /// which is left in `VIDEO_ENCODE_SRC_KHR` layout.
+    /// Convert `src_image` into `target_image`, the encoder's input image of
+    /// the size `coded`, which is left in `VIDEO_ENCODE_SRC_KHR` layout. Its
+    /// padding repeats the picture's edge.
     ///
     /// The conversion waits for `waits` on the GPU, acquires and releases the
     /// source as `ownership` says, signals `extra_signals` with its own
@@ -747,13 +801,14 @@ impl ColorConverter {
         src_image: vk::Image,
         ownership: SourceOwnership,
         target_image: vk::Image,
+        coded: vk::Extent2D,
         waits: &[vk::SemaphoreSubmitInfo<'static>],
         extra_signals: &[vk::SemaphoreSubmitInfo<'static>],
     ) -> Result<TimelinePoint> {
         self.convert(
             src_image,
             ownership,
-            Target::Video(target_image),
+            Target::Video(target_image, coded),
             waits,
             extra_signals,
         )
@@ -956,7 +1011,7 @@ impl ColorConverter {
             );
 
             match target {
-                Target::Video(target_image) => {
+                Target::Video(target_image, coded) => {
                     // Transition target image (encoder's input) to TRANSFER_DST layout.
                     // The encoder's init clears the input image and leaves it in
                     // VIDEO_ENCODE_SRC_KHR, so we must use that (not UNDEFINED) as the
@@ -988,7 +1043,8 @@ impl ColorConverter {
                     );
 
                     // Copy buffer to target image - use per-plane copies for multi-planar formats.
-                    let copy_regions = self.build_buffer_to_image_copy_regions();
+                    let mut copy_regions = Self::build_buffer_to_image_copy_regions(&self.config);
+                    copy_regions.extend(padding_regions(&copy_regions, &self.config, coded));
 
                     device.cmd_copy_buffer_to_image(
                         self.command_buffer,
@@ -1036,7 +1092,7 @@ impl ColorConverter {
                         self.command_buffer,
                         &vk::DependencyInfo::default().memory_barriers(&to_copy),
                     );
-                    let regions = self.build_buffer_to_image_copy_regions();
+                    let regions = Self::build_buffer_to_image_copy_regions(&self.config);
                     for (region, image) in regions.into_iter().zip([luma, chroma]) {
                         let region = vk::BufferImageCopy {
                             image_subresource: vk::ImageSubresourceLayers {
@@ -1250,6 +1306,73 @@ mod tests {
         assert_eq!(ColorSpec::Bt2020Pq as u32, 3);
         assert_eq!(ColorSpec::Bt2020Hlg as u32, 4);
         assert_eq!(ColorSpec::Bt601 as u32, 5);
+    }
+
+    /// The bytes that `region` reads from the buffer, `texel` bytes for each
+    /// texel: its first byte, the bytes of a row and the rows.
+    fn bytes_read(region: &vk::BufferImageCopy, texel: u64) -> (u64, u64, u32) {
+        (
+            region.buffer_offset,
+            u64::from(region.image_extent.width) * texel,
+            region.image_extent.height,
+        )
+    }
+
+    #[test]
+    fn the_padding_repeats_the_last_row_of_each_plane() {
+        // The bytes of a luma row, of a chroma texel and of a chroma row.
+        for (format, luma, chroma_texel, chroma, chroma_rows) in [
+            (OutputFormat::NV12, 1920, 2, 1920, 540),
+            (OutputFormat::P010, 3840, 4, 3840, 540),
+            (OutputFormat::YUV444, 1920, 2, 3840, 1080),
+            (OutputFormat::YUV444P10, 3840, 4, 7680, 1080),
+        ] {
+            let config = ColorConverterConfig::new(
+                1920,
+                1080,
+                RgbFormat::BGRx,
+                format,
+                ColorSpec::Srgb,
+                ColorSpec::Srgb,
+                ColorRange::Limited,
+            );
+            let coded = vk::Extent2D {
+                width: 1920,
+                height: 1088,
+            };
+            let planes = ColorConverter::build_buffer_to_image_copy_regions(&config);
+            let chroma_start = luma * 1080;
+            assert_eq!(planes[1].buffer_offset, chroma_start, "{format:?}");
+
+            let padding = padding_regions(&planes, &config, coded);
+
+            let (of_luma, of_chroma): (Vec<vk::BufferImageCopy>, Vec<vk::BufferImageCopy>) =
+                padding.into_iter().partition(|region| {
+                    region.image_subresource.aspect_mask == vk::ImageAspectFlags::PLANE_0
+                });
+            assert_eq!(of_luma.len(), 8, "{format:?}");
+            for (row, region) in of_luma.iter().enumerate() {
+                assert_eq!(region.image_offset.y, 1080 + row as i32);
+                assert_eq!(bytes_read(region, luma / 1920), (luma * 1079, luma, 1));
+            }
+            let last = chroma_start + chroma * (chroma_rows - 1);
+            assert_eq!(of_chroma.len() as u64, chroma_rows * 8 / 1080, "{format:?}");
+            for (row, region) in of_chroma.iter().enumerate() {
+                assert_eq!(region.image_offset.y as usize, chroma_rows as usize + row);
+                assert_eq!(bytes_read(region, chroma_texel), (last, chroma, 1));
+            }
+            assert!(
+                padding_regions(
+                    &planes,
+                    &config,
+                    vk::Extent2D {
+                        height: 1080,
+                        ..coded
+                    }
+                )
+                .is_empty()
+            );
+        }
     }
 
     #[test]

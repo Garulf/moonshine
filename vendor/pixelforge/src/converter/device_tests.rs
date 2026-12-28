@@ -274,19 +274,21 @@ fn context() -> Result<VideoContext, Box<dyn std::error::Error>> {
         .build()?)
 }
 
-/// Convert `src`, in `GENERAL`, into `target`, and wait for it.
+/// Convert `src`, in `GENERAL`, into the `encoder`'s next input image, and wait
+/// for it.
 fn convert_into(
     converter: &mut ColorConverter,
     src: vk::Image,
-    target: vk::Image,
+    encoder: &Encoder,
 ) -> crate::error::Result<()> {
+    let target = encoder.input_slot()?.image();
     let general = SourceOwnership {
         old_layout: vk::ImageLayout::GENERAL,
         acquire_from: None,
         release_to: None,
         final_layout: vk::ImageLayout::GENERAL,
     };
-    converter.convert_with(src, general, target, &[], &[])?;
+    converter.convert_with(src, general, target, encoder.coded_extent(), &[], &[])?;
     converter.wait_idle()
 }
 
@@ -311,7 +313,7 @@ fn convert(
     );
     let mut converter = ColorConverter::new(context.clone(), config)?;
     let description = converter.color_description();
-    convert_into(&mut converter, src.image, encoder.input_slot()?.image())?;
+    convert_into(&mut converter, src.image, encoder)?;
     Ok((read_luma(context, &converter, output_format)?, description))
 }
 
@@ -344,7 +346,7 @@ fn scale_grey(
     );
     config.input_size = Some((width, height));
     let mut converter = ColorConverter::new(context.clone(), config)?;
-    convert_into(&mut converter, src.image, encoder.input_slot()?.image())?;
+    convert_into(&mut converter, src.image, encoder)?;
     read_luma(context, &converter, OutputFormat::NV12)
 }
 
@@ -381,7 +383,7 @@ fn packed_yuv444_keeps_every_sample() -> Result<(), Box<dyn std::error::Error>> 
         );
         config.packed_picture = Some((width, height));
         let mut converter = ColorConverter::new(context.clone(), config)?;
-        convert_into(&mut converter, src.image, encoder.input_slot()?.image())?;
+        convert_into(&mut converter, src.image, encoder)?;
         let samples = read_samples(&context, &converter, output, WIDTH * HEIGHT * 3 / 2)?;
 
         let half = HEIGHT / 2;
@@ -705,7 +707,7 @@ fn a_replaced_source_image_is_read_afresh() -> Result<(), Box<dyn std::error::Er
     );
     let convert_with = |converter: &mut ColorConverter, pixels: &[u8]| {
         let src = unsafe { create_src_image(&context, WIDTH, HEIGHT, pixels)? };
-        convert_into(converter, src.image, encoder.input_slot()?.image())?;
+        convert_into(converter, src.image, &encoder)?;
         let luma = read_luma(&context, converter, OutputFormat::NV12)?;
         drop(src);
         Ok::<_, Box<dyn std::error::Error>>(luma)
@@ -801,7 +803,7 @@ fn by_hand_and_by_encoder(
     let mut a = Vec::new();
     for (_, src) in &sources {
         let slot = by_hand.input_slot()?;
-        convert_into(&mut converter, src.image, slot.image())?;
+        convert_into(&mut converter, src.image, &by_hand)?;
         a.extend(pollster::block_on(by_hand.submit(Frame::input(slot))?)?.data);
     }
 
@@ -900,7 +902,7 @@ fn encode_is_deterministic() -> Result<(), Box<dyn std::error::Error>> {
                     create_src_image(&context, ENCODE_WIDTH, ENCODE_HEIGHT, &moving_frame(n))?
                 };
                 let slot = encoder.input_slot()?;
-                convert_into(&mut converter, src.image, slot.image())?;
+                convert_into(&mut converter, src.image, &encoder)?;
                 packets.push(pollster::block_on(encoder.submit(Frame::input(slot))?)?.data);
             }
             Ok(packets)
@@ -957,7 +959,7 @@ fn an_encoder_scales_a_larger_source() -> Result<(), Box<dyn std::error::Error>>
         }
         let src = unsafe { create_src_image(&context, big_width, big_height, &pixels)? };
         let slot = by_hand.input_slot()?;
-        convert_into(&mut converter, src.image, slot.image())?;
+        convert_into(&mut converter, src.image, &by_hand)?;
         a.extend(pollster::block_on(by_hand.submit(Frame::input(slot))?)?.data);
         let image = SourceImage::new(
             &context,

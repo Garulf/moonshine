@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep the green rows that the codecs add below the picture at 1080p out of its last rows. The encoder now repeats the edge of the picture there. `vendor/pixelforge` has the fix.
 - Keep the QoS marking on video packets that are sent with segmentation offload.
 - Make box art without holding up the threads that send a running stream.
 - Look for new applications without holding up those threads either.

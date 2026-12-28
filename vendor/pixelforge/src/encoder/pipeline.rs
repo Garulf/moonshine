@@ -371,8 +371,8 @@ impl EncodePipeline {
                 config.bitstream_buffer_size,
             )?;
 
-            // Zero the padding between the user dimensions and the aligned coded
-            // extent so the first frame has no undefined samples.
+            // Zero the image so that no sample is undefined, also when the caller
+            // fills it and leaves its padding out.
             clear_input_image(
                 context,
                 &ClearImageParams {

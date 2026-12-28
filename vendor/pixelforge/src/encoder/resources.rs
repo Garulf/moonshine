@@ -1,6 +1,7 @@
 use crate::encoder::input::SourceOwnership;
 use crate::encoder::{BitDepth, ChromaFormat};
 use crate::error::{PixelForgeError, Result};
+use crate::padding;
 use crate::vulkan::VideoContext;
 use ash::vk::TaggedStructure;
 use ash::vk::{self, Handle};
@@ -424,6 +425,9 @@ pub(crate) struct UploadParams<'a> {
     pub width: u32,
     /// The height of the image.
     pub height: u32,
+    /// The size of the destination image. What is larger than the source is
+    /// padding, which repeats the source's edge.
+    pub coded: (u32, u32),
     /// The chroma format of the image.
     pub chroma_format: ChromaFormat,
     /// The current layout of the input image.
@@ -437,6 +441,40 @@ pub(crate) struct UploadParams<'a> {
     /// What the copy signals once done: the point the encode waits on, and
     /// any release the caller asked for.
     pub signals: &'a [vk::SemaphoreSubmitInfo<'static>],
+}
+
+/// The copies that repeat the edge of a `picture` in the padding of an image
+/// of the size `coded`, for the copies of its whole `planes`.
+fn padding_regions(
+    planes: &[vk::ImageCopy],
+    picture: (u32, u32),
+    coded: (u32, u32),
+) -> Vec<vk::ImageCopy> {
+    let offset = |(x, y): (u32, u32)| vk::Offset3D {
+        x: x as i32,
+        y: y as i32,
+        z: 0,
+    };
+    let mut regions = Vec::new();
+    for plane in planes {
+        let size = (plane.extent.width, plane.extent.height);
+        let coded = padding::coded_plane(size, picture, coded);
+        regions.extend(
+            padding::edge_copies(size, coded)
+                .into_iter()
+                .map(|copy| vk::ImageCopy {
+                    src_offset: offset(copy.from),
+                    dst_offset: offset(copy.to),
+                    extent: vk::Extent3D {
+                        width: copy.size.0,
+                        height: copy.size.1,
+                        depth: 1,
+                    },
+                    ..*plane
+                }),
+        );
+    }
+    regions
 }
 
 /// Copy a source image into the encoder's input image on the transfer queue.
@@ -565,11 +603,13 @@ pub(crate) fn upload_image_to_input(
         },
         ..y_copy_region
     };
-    let regions: &[vk::ImageCopy] = if params.rgb {
-        &[rgb_copy_region]
+    let mut regions = if params.rgb {
+        vec![rgb_copy_region]
     } else {
-        &[y_copy_region, uv_copy_region]
+        vec![y_copy_region, uv_copy_region]
     };
+    let picture = (params.width, params.height);
+    regions.extend(padding_regions(&regions, picture, params.coded));
 
     unsafe {
         device.cmd_copy_image(
@@ -578,7 +618,7 @@ pub(crate) fn upload_image_to_input(
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
             params.dst_image,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            regions,
+            &regions,
         );
     }
 
@@ -1153,6 +1193,37 @@ pub(crate) struct ClearImageParams {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_uploaded_picture_fills_its_padding() {
+        let plane = |width, height| vk::ImageCopy {
+            extent: vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            },
+            ..Default::default()
+        };
+        let planes = [plane(1920, 1080), plane(960, 540)];
+
+        let regions = padding_regions(&planes, (1920, 1080), (1920, 1088));
+
+        let rows: Vec<_> = regions
+            .iter()
+            .map(|region| {
+                (
+                    region.src_offset.y,
+                    region.dst_offset.y,
+                    region.extent.width,
+                    region.extent.height,
+                )
+            })
+            .collect();
+        let luma = (1080..1088).map(|row| (1079, row, 1920, 1));
+        let chroma = (540..544).map(|row| (539, row, 960, 1));
+        assert_eq!(rows, luma.chain(chroma).collect::<Vec<_>>());
+        assert!(padding_regions(&planes, (1920, 1080), (1920, 1080)).is_empty());
+    }
 
     #[test]
     fn timestamp_delta_scales_by_the_period() {

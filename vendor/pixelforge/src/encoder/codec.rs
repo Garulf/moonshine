@@ -68,6 +68,10 @@ pub(crate) struct EncoderCommon {
     /// device's picture-access granularity).
     pub aligned_width: u32,
     pub aligned_height: u32,
+    /// The size an uploaded picture fills: the coded extent, or the display
+    /// size on a transfer queue that cannot copy single rows, which leaves the
+    /// padding zeroed.
+    pub upload_extent: (u32, u32),
 
     /// Async slot rotation + bitstream readback.
     pub pipeline: EncodePipeline,
@@ -176,6 +180,7 @@ impl EncoderCommon {
                     dst_image: slot_image,
                     width: self.config.dimensions.width,
                     height: self.config.dimensions.height,
+                    coded: self.upload_extent,
                     chroma_format: self.config.chroma_format,
                     input_image_layout: slot_layout,
                     rgb: self.rgb_input.is_some(),
@@ -238,11 +243,11 @@ impl EncoderCommon {
     /// The coded extent of the current frame's source picture.
     ///
     /// The aligned extent for the encoder's own input images, which are made
-    /// that large and have their padding zeroed. A source read directly may
-    /// be only the display size, as a DMA-BUF from a capture protocol has to
-    /// be. Its coded extent is then the display size, which the spec allows:
-    /// the stream headers already crop to it, and what the encoder reads
-    /// beyond the image is the implementation's padding.
+    /// that large and have their padding filled with the picture's edge. A
+    /// source read directly may be only the display size, as a DMA-BUF from a
+    /// capture protocol has to be. Its coded extent is then the display size,
+    /// which the spec allows: the stream headers already crop to it, and what
+    /// the encoder reads beyond the image is the implementation's padding.
     pub fn source_coded_extent(&self) -> vk::Extent2D {
         let aligned = vk::Extent2D {
             width: self.aligned_width,
@@ -1597,6 +1602,11 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
     )?;
 
     let upload_queue_family = context.transfer_queue_family();
+    let upload_extent = if context.transfer_queue_copies_single_rows() {
+        (aligned_width, aligned_height)
+    } else {
+        (width, height)
+    };
     let cmd = create_command_resources(context, encode_queue_family, upload_queue_family)?;
 
     // Each encode writes the whole buffer as its destination range, which has
@@ -1638,6 +1648,7 @@ pub(crate) fn build_encoder_common(req: CommonInitRequest) -> Result<CommonInit>
         session_memory,
         aligned_width,
         aligned_height,
+        upload_extent,
         pipeline,
         gop,
         input_frame_num: 0,
